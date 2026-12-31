@@ -49,7 +49,7 @@ export function formatFriendlyDate(isoString) {
   }
 }
 
-export function showToast(message, durationMs = 2400) {
+export function showToast(message, durationMs = 2000) {
   let container = document.getElementById('toast-container');
   if (!container) {
     container = document.createElement('div');
@@ -57,6 +57,8 @@ export function showToast(message, durationMs = 2400) {
     container.className = 'toast-container';
     document.body.appendChild(container);
   }
+  // 始终只保留最新 1 条轻提示，避免连续操作时堆叠遮挡内容
+  container.innerHTML = '';
   const el = document.createElement('div');
   el.className = 'toast-msg';
   el.textContent = message;

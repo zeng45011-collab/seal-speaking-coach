@@ -214,6 +214,63 @@ const GRAMMAR_RULES = [
     regex: /(?:^|\s)(i)(?=\s+(?:am|was|will|would|have|had|can|could|think|want|like|need|hope|work|study)\b|'m\b|'d\b|'ve\b|'ll\b)/,
     fix: () => 'I',
     reason: '英文第一人称代词 “I” 无论在句首还是句中，永远需要大写（在正式英文邮件与文字沟通中尤为重要）。'
+  },
+  // === 矿业工程 / STAR 行为面试 / 生活扩容高频纠错规则 (v2.0) ===
+  {
+    id: 'mining-major-term',
+    type: '中式英语',
+    regex: /\bmine\s+engineering\b/i,
+    fix: () => 'mining engineering',
+    reason: '“采矿工程”固定专业英文名称是 mining engineering，不能直译为 mine engineering。'
+  },
+  {
+    id: 'prep-responsible-of',
+    type: '介词',
+    regex: /\bresponsible\s+of\b/i,
+    fix: () => 'responsible for',
+    reason: '表达“负责……”固定搭配是 be responsible for + 名词/动名词，不能用 of！'
+  },
+  {
+    id: 'prep-in-charge-for',
+    type: '介词',
+    regex: /\bin\s+charge\s+for\b/i,
+    fix: () => 'in charge of',
+    reason: '“主管/负责某事”固定搭配是 in charge of，不是 in charge for（可与 responsible for 对比记忆）。'
+  },
+  {
+    id: 'prep-depend-of',
+    type: '介词',
+    regex: /\b(depend|depends|depended|depending)\s+of\b/i,
+    fix: (m) => `${m[1]} on`,
+    reason: '“取决于/依赖……”固定搭配是 depend on，不能受中文影响误写为 depend of。'
+  },
+  {
+    id: 'prep-apply-missing-for',
+    type: '介词',
+    regex: /\b(apply|applied|applying)\s+(a\s+|the\s+|my\s+)?(visa|work\s+visa|job|position|role|internship|program)\b/i,
+    fix: (m) => `${m[1]} for ${m[2] || 'a '}${m[3]}`,
+    reason: '表示“申请签证/岗位/实习”时 apply 是不及物动词，必须加介词 for（apply for a visa / job）！'
+  },
+  {
+    id: 'mining-safety-hat',
+    type: '中式英语',
+    regex: /\bsafety\s+hat(s)?\b/i,
+    fix: (m) => `hard hat${m[1] || ''}`,
+    reason: '海外矿山与工程现场把“安全帽”地道称为 hard hat（或 safety helmet），很少说 safety hat。'
+  },
+  {
+    id: 'life-split-bill-with',
+    type: '语法',
+    regex: /\b(repair|fix)\s+(car|brake|engine|boiler|leak|flat)\b/i,
+    fix: (m) => `${m[1]} the ${m[2]}`,
+    reason: '在英文中单数可数名词（car / brake / leak 等）前面需要加上限定词（如 the / my / a），不能光秃秃裸用。'
+  },
+  {
+    id: 'chinglish-open-door-window-ok',
+    type: '中式英语',
+    regex: /\bsplit\s+money\b/i,
+    fix: () => 'split the bill / split the cost',
+    reason: '日常与室友或朋友“AA 平摊费用”母语者说 split the bill / split the bills evenly，不说 split money。'
   }
 ];
 
@@ -538,7 +595,17 @@ export function buildLocalSessionReview({ scenario, difficulty, messages }) {
     'life-smalltalk': { nextScenarioId: 'life-landlord', nextTitle: '和房东/邻居沟通' },
     'life-landlord': { nextScenarioId: 'life-directions', nextTitle: '求助问路' },
     'life-appointment': { nextScenarioId: 'life-doctor', nextTitle: '看医生' },
-    'life-directions': { nextScenarioId: 'interview-intro', nextTitle: '自我介绍' }
+    'life-directions': { nextScenarioId: 'interview-intro', nextTitle: '自我介绍' },
+    'interview-mining-major': { nextScenarioId: 'interview-mining-intern', nextTitle: '矿山实习与现场项目' },
+    'interview-mining-intern': { nextScenarioId: 'interview-mining-safety', nextTitle: '井下安全与 HSE 规范' },
+    'interview-mining-safety': { nextScenarioId: 'interview-mining-overseas', nextTitle: '海外矿山与 FIFO 轮班意愿' },
+    'interview-mining-overseas': { nextScenarioId: 'interview-star-conflict', nextTitle: '行为面试 STAR：分歧与攻坚' },
+    'interview-star-conflict': { nextScenarioId: 'interview-reverse-deep', nextTitle: '终面高管深度反问专题' },
+    'interview-reverse-deep': { nextScenarioId: 'life-visa-embassy', nextTitle: '工作签证面签与补件沟通' },
+    'life-clinic-er': { nextScenarioId: 'life-car-repair', nextTitle: '海外修车与报价沟通' },
+    'life-car-repair': { nextScenarioId: 'life-roommate-dispute', nextTitle: '海外合租纠纷与委婉立规' },
+    'life-visa-embassy': { nextScenarioId: 'life-customs', nextTitle: '机场海关' },
+    'life-roommate-dispute': { nextScenarioId: 'life-landlord', nextTitle: '和房东/邻居沟通' }
   };
 
   const rec = nextRecommendationMap[scenario?.id] || {

@@ -6,6 +6,12 @@ import {
   DIFFICULTY_LEVELS,
   getScenarioById
 } from '../data/scenarios.js';
+import {
+  EXPRESSION_UPGRADE_BANK,
+  DICTATION_BANK,
+  diffDictation,
+  pickNewDrillForMistake
+} from '../data/training-bank.js';
 import { lookupLocalWord, normalizeWord } from '../data/dictionary.js';
 import {
   AI_PRESET_ORDER,
@@ -15,9 +21,13 @@ import {
   generateSessionReview,
   generateTurnHint,
   explainWordInContext,
-  testAiConnection
+  testAiConnection,
+  generateExpressionUpgrade,
+  generateMistakeDrill,
+  evaluateMistakeDrill
 } from '../services/ai-engine.js';
 import {
+  SRS_INTERVALS,
   getSettings,
   saveSettings,
   getSessions,
@@ -25,6 +35,10 @@ import {
   saveCompletedSession,
   deleteSession,
   getMistakes,
+  getDueMistakes,
+  getMistakeClusters,
+  recordMistakeReviewResult,
+  seedDemoMistakes,
   addMistakesFromTurn,
   toggleMistakeMastered,
   deleteMistake,
@@ -32,6 +46,10 @@ import {
   isExpressionSaved,
   toggleSaveExpression,
   deleteSavedExpression,
+  getUpgradeRecords,
+  saveUpgradeRecord,
+  getDictationRecords,
+  saveDictationRecord,
   getCustomScenarios,
   addCustomScenario,
   deleteCustomScenario,
@@ -46,35 +64,67 @@ import {
   subscribeTtsState,
   getActiveSpeakingId
 } from '../services/tts.js';
-import { renderSealMascot, renderScoreRingSvg, renderTrendChartSvg } from './mascot.js';
+import {
+  renderSealMascot,
+  renderScoreRingSvg,
+  renderTrendChartSvg,
+  renderAbilityRadarSvg,
+  renderErrorTrendSvg
+} from './mascot.js';
 import { escapeHtml, renderTappableEnglish, formatFriendlyDate, showToast } from './helpers.js';
 
 const TTS_SPEEDS = [0.75, 0.9, 1.0, 1.15];
 
 const state = {
-  route: 'home', // 'home' | 'chat' | 'review' | 'records' | 'notebook' | 'settings'
-  categoryFilter: 'all', // 'all' | 'interview' | 'life'
+  route: 'home', // 'home' | 'studio' | 'chat' | 'review' | 'records' | 'notebook' | 'settings'
+  categoryFilter: 'all', // 'all' | 'mining' | 'star' | 'interview' | 'life'
   prepScenarioId: null,
   selectedDifficulty: 'normal',
+  isOnline: typeof navigator === 'undefined' ? true : navigator.onLine,
 
   // 当前进行中的对话会话
-  activeSession: null, // { id, scenario, difficulty, messages, collapsedMap, transOpenMap, hintOpen, hintData, hintLoading, phrasesOpen, sending, reviewing, draft }
+  activeSession: null,
 
   // 当前查看的复盘会话记录
   viewingSession: null,
   reviewTab: 'report', // 'report' | 'transcript'
 
-  // 学习记录页
+  // v2.0 专项特训室（表达升级 + 听力跟读文字版）
+  studioTab: 'upgrade', // 'upgrade' | 'dictation'
+  upgradeCategory: 'all', // 'all' | 'mining' | 'interview' | 'life'
+  upgradeMode: 'bank', // 'bank' | 'custom'
+  upgradeIndex: 0,
+  upgradeDraft: '',
+  upgradeCustomZh: '',
+  upgradeResult: null,
+  upgradeLoading: false,
+
+  dictCategory: 'all', // 'all' | 'mining' | 'interview' | 'life'
+  dictSource: 'bank', // 'bank' | 'expressions'
+  dictIndex: 0,
+  dictInput: '',
+  dictRate: 0.9,
+  dictHintLevel: 0, // 0=无提示, 1=词数+首字母, 2=中文意思
+  dictPeekOpen: false,
+  dictResult: null,
+
+  // 学习数据页
   trendMetric: 'overall',
   historyCategoryFilter: 'all',
 
   // 词句与错题本页
   notebookTab: 'mistakes', // 'mistakes' | 'expressions'
+  mistakeViewMode: 'cluster', // 'cluster' | 'list'
+  expandedClusters: {},
   mistakeTypeFilter: 'all',
   mistakeStatusFilter: 'pending', // 'pending' | 'mastered' | 'all'
   quizMaskMode: false,
   revealedQuizIds: {},
   exprSearch: '',
+  exprTierFilter: 'all',
+
+  // v2.0 艾宾浩斯同类新题检验弹窗
+  srsModal: null, // { queueIds, currentIdx, mistake, drill, userInput, result, loading, usedDrillIds, passedCount }
 
   // 设置页状态
   showApiKey: false,
@@ -83,7 +133,7 @@ const state = {
   showKeyGuide: false,
 
   // 弹窗状态
-  wordLookupModal: null, // { word, context, data, loadingAi, errorAi }
+  wordLookupModal: null,
   customScenarioModalOpen: false,
   pwaGuideModalOpen: false,
   deferredInstallPrompt: null
@@ -122,6 +172,18 @@ export function initApp() {
     });
   });
 
+  // 监听网络在线/离线状态，体现 PWA 离线可用能力
+  window.addEventListener('online', () => {
+    state.isOnline = true;
+    showToast('🟢 网络已恢复，实时 AI 对话可用');
+    renderApp();
+  });
+  window.addEventListener('offline', () => {
+    state.isOnline = false;
+    showToast('📴 已进入离线模式，演示对话/特训/错题本仍可照常练习');
+    renderApp();
+  });
+
   bindGlobalEvents();
   renderApp();
 }
@@ -135,6 +197,15 @@ function renderApp({ scrollChatToBottom = false } = {}) {
   if (existingTextarea && state.activeSession) {
     state.activeSession.draft = existingTextarea.value;
   }
+  const existingUpgradeDraft = document.getElementById('upgrade-draft-input');
+  if (existingUpgradeDraft) state.upgradeDraft = existingUpgradeDraft.value;
+  const existingUpgradeZh = document.getElementById('upgrade-custom-zh');
+  if (existingUpgradeZh) state.upgradeCustomZh = existingUpgradeZh.value;
+  const existingDictInput = document.getElementById('dictation-input-box');
+  if (existingDictInput) state.dictInput = existingDictInput.value;
+  const existingSrsInput = document.getElementById('srs-drill-input');
+  if (existingSrsInput && state.srsModal) state.srsModal.userInput = existingSrsInput.value;
+
   const existingStream = document.getElementById('chat-stream');
   const prevScrollTop = existingStream ? existingStream.scrollTop : null;
 
@@ -148,6 +219,11 @@ function renderApp({ scrollChatToBottom = false } = {}) {
     <div class="app-shell ${isImmersiveChat ? 'chat-locked' : ''}">
       ${renderDesktopSidebar(stats, liveAi)}
       <main class="main-stage ${isImmersiveChat ? 'immersive-stage' : ''} ${isReviewPage ? 'review-stage' : ''}">
+        ${
+          !state.isOnline
+            ? `<div class="offline-banner">📴 当前离线 · 已缓存场景演示、表达升级、听力跟读与错题复习均可继续使用</div>`
+            : ''
+        }
         ${renderMainRoute(stats, settings, liveAi)}
       </main>
       ${renderMobileTabbar(stats, isImmersiveChat || isReviewPage)}
@@ -176,12 +252,13 @@ function renderApp({ scrollChatToBottom = false } = {}) {
 function renderDesktopSidebar(stats, liveAi) {
   const navItems = [
     { id: 'home', icon: '🎯', label: '口语场景练习' },
-    { id: 'records', icon: '📈', label: '学习记录与趋势' },
+    { id: 'studio', icon: '⚡', label: '表达升级 · 听写' },
+    { id: 'records', icon: '📊', label: '学习数据与雷达' },
     {
       id: 'notebook',
       icon: '📕',
-      label: '表达与错题本',
-      badge: stats.unmasteredMistakeCount > 0 ? stats.unmasteredMistakeCount : ''
+      label: '错题复习 · 表达库',
+      badge: stats.dueMistakeCount > 0 ? stats.dueMistakeCount : ''
     },
     { id: 'settings', icon: '⚙️', label: 'AI 引擎与设置' }
   ];
@@ -230,19 +307,23 @@ function renderDesktopSidebar(stats, liveAi) {
 function renderMobileTabbar(stats, hidden) {
   const activeNav = state.route;
   return `
-    <nav class="mobile-tabbar ${hidden ? 'hidden' : ''}" aria-label="底部导航">
+    <nav class="mobile-tabbar mobile-tabbar-5 ${hidden ? 'hidden' : ''}" aria-label="底部导航">
       <button class="tab-btn ${activeNav === 'home' ? 'active' : ''}" data-action="nav" data-route="home">
         <span class="tab-icon">🎯</span>
-        <span>场景练习</span>
+        <span>场景</span>
+      </button>
+      <button class="tab-btn ${activeNav === 'studio' ? 'active' : ''}" data-action="nav" data-route="studio">
+        <span class="tab-icon">⚡</span>
+        <span>特训</span>
       </button>
       <button class="tab-btn ${activeNav === 'records' ? 'active' : ''}" data-action="nav" data-route="records">
-        <span class="tab-icon">📈</span>
-        <span>学习记录</span>
+        <span class="tab-icon">📊</span>
+        <span>数据</span>
       </button>
       <button class="tab-btn ${activeNav === 'notebook' ? 'active' : ''}" data-action="nav" data-route="notebook">
         <span class="tab-icon">📕</span>
-        <span>词句错题</span>
-        ${stats.unmasteredMistakeCount > 0 ? `<span class="tab-badge">${stats.unmasteredMistakeCount}</span>` : ''}
+        <span>错题</span>
+        ${stats.dueMistakeCount > 0 ? `<span class="tab-badge">${stats.dueMistakeCount}</span>` : ''}
       </button>
       <button class="tab-btn ${activeNav === 'settings' ? 'active' : ''}" data-action="nav" data-route="settings">
         <span class="tab-icon">⚙️</span>
@@ -254,6 +335,8 @@ function renderMobileTabbar(stats, hidden) {
 
 function renderMainRoute(stats, settings, liveAi) {
   switch (state.route) {
+    case 'studio':
+      return renderStudioView(stats, settings, liveAi);
     case 'chat':
       return renderChatView(settings, liveAi);
     case 'review':
@@ -270,13 +353,17 @@ function renderMainRoute(stats, settings, liveAi) {
   }
 }
 
-// ==================== 视图 1：首页场景大厅 ====================
+// ==================== 视图 1：首页场景大厅（28 场景 + 矿业专题 + 每日任务条） ====================
 
 function renderHomeView(stats, settings, liveAi) {
   const allScenarios = getAllAvailableScenarios();
   const filtered =
     state.categoryFilter === 'all'
       ? allScenarios
+      : state.categoryFilter === 'mining'
+      ? allScenarios.filter((s) => s.track === 'mining')
+      : state.categoryFilter === 'star'
+      ? allScenarios.filter((s) => s.track === 'star')
       : allScenarios.filter((s) => s.category === state.categoryFilter);
 
   const sessions = getSessions();
@@ -287,10 +374,14 @@ function renderHomeView(stats, settings, liveAi) {
     }
   });
 
-  // 智能推荐下一个未练场景
+  // 优先推荐矿业面试第一站或未练场景
   const nextUnpracticed =
-    SCENARIOS.find((s) => !bestScoreMap[s.id]) || SCENARIOS[0];
+    SCENARIOS.find((s) => s.id === 'interview-mining-major' && !bestScoreMap[s.id]) ||
+    SCENARIOS.find((s) => !bestScoreMap[s.id]) ||
+    SCENARIOS[0];
 
+  const miningCount = allScenarios.filter((s) => s.track === 'mining').length;
+  const starCount = allScenarios.filter((s) => s.track === 'star').length;
   const interviewCount = allScenarios.filter((s) => s.category === 'interview').length;
   const lifeCount = allScenarios.filter((s) => s.category === 'life').length;
 
@@ -299,13 +390,14 @@ function renderHomeView(stats, settings, liveAi) {
       <div class="brand-cluster">
         <span style="font-size:20px">🦭</span>
         <span class="brand-name">海豹口语陪练</span>
+        <span class="ver-badge">v2</span>
       </div>
       <div class="top-pills">
         <span class="stat-pill streak" title="连续练习天数">🔥 ${stats.streakDays}天</span>
         <button class="stat-pill ${liveAi ? 'ai-live' : 'ai-demo'}" data-action="nav" data-route="settings">
-          ${liveAi ? '✨ AI就绪' : '🎭 演示'}
+          ${liveAi ? '✨ AI' : '🎭 演示'}
         </button>
-        <button class="stat-pill" data-action="open-pwa-guide" title="添加到手机主屏幕">📲 安装</button>
+        <button class="stat-pill" data-action="open-pwa-guide" title="添加到手机主屏幕">📲</button>
       </div>
     </header>
 
@@ -315,28 +407,54 @@ function renderHomeView(stats, settings, liveAi) {
         <div class="hero-copy">
           <h1>${
             stats.totalSessions === 0
-              ? '嗨！用打字练出地道海外口语吧'
-              : `继续加油！已累计英文输出 ${stats.totalWords} 词`
+              ? '矿业面试 & 出国生活实战'
+              : `本周已完成 ${stats.weeklyCompleted}/${stats.weeklyGoal} 次 · 输出 ${stats.totalWords} 词`
           }</h1>
-          <p>专为四六级迈向海外求职/生活定制 · 无需开口录音，每答即时纠错 + 结束深度复盘。</p>
+          <p>四六级进阶海外实战 · 纯打字零录音，28场景 + 升级/听写/错题复习。</p>
         </div>
       </div>
       <div class="hero-progress-row">
         <div class="hero-metrics">
-          <span>已练 <strong>${stats.completedScenarioIds.length}/${SCENARIOS.length}</strong></span>
-          <span>均分 <strong>${stats.avgScore || '--'}</strong></span>
+          <span>场景 <strong>${stats.completedScenarioIds.length}/${SCENARIOS.length}</strong></span>
+          <span>周目标 <strong>${stats.weeklyProgressPct}%</strong></span>
+          <span>均分 <strong>${stats.avgScore || '—'}</strong></span>
         </div>
         <button class="btn-3d btn-primary btn-sm" style="white-space:nowrap;flex-shrink:0" data-action="open-prep" data-scenario-id="${nextUnpracticed.id}">
-          🚀 练 · ${escapeHtml(nextUnpracticed.title.slice(0, 6))}
+          🚀 ${escapeHtml(nextUnpracticed.id === 'interview-mining-major' ? '矿业面试' : nextUnpracticed.title.slice(0, 5))}
         </button>
       </div>
     </section>
+
+    <!-- 每日三项快捷特训条 -->
+    <div class="quick-launch-grid">
+      <button class="quick-launch-card srs" data-action="open-srs-quick">
+        <span class="ql-icon">🧠</span>
+        <div class="ql-body">
+          <div class="ql-title">艾宾浩斯复习</div>
+          <div class="ql-sub">${stats.dueMistakeCount > 0 ? `${stats.dueMistakeCount} 题今日待检` : '去聚类错题本'}</div>
+        </div>
+      </button>
+      <button class="quick-launch-card upg" data-action="open-studio-tab" data-tab="upgrade">
+        <span class="ql-icon">✨</span>
+        <div class="ql-body">
+          <div class="ql-title">表达三档升级</div>
+          <div class="ql-sub">能懂→自然→地道</div>
+        </div>
+      </button>
+      <button class="quick-launch-card dic" data-action="open-studio-tab" data-tab="dictation">
+        <span class="ql-icon">🎧</span>
+        <div class="ql-body">
+          <div class="ql-title">听力打字跟读</div>
+          <div class="ql-sub">${stats.dictationCount > 0 ? `均准 ${stats.avgDictationAccuracy}%` : 'TTS复述比对'}</div>
+        </div>
+      </button>
+    </div>
 
     ${
       !liveAi
         ? `<div class="demo-notice-card">
             <div>
-              <strong>🎭 当前为演示体验模式</strong>：内置18个场景多轮对话与真实语法纠错。在设置页填入 DeepSeek（国内直连）或通义/Gemini Key 即可解锁无限自由对话！
+              <strong>🎭 当前为演示体验模式</strong>：全部 28 场景、表达升级、听力跟读与错题复习均可直接体验。填入 DeepSeek Key 解锁无限自由对话！
             </div>
             <button class="btn-3d btn-amber btn-sm" style="flex-shrink:0;white-space:nowrap" data-action="nav" data-route="settings">去填 Key</button>
           </div>`
@@ -348,10 +466,16 @@ function renderHomeView(stats, settings, liveAi) {
         <button class="cat-chip ${state.categoryFilter === 'all' ? 'active' : ''}" data-action="filter-cat" data-cat="all">
           全部 (${allScenarios.length})
         </button>
+        <button class="cat-chip ${state.categoryFilter === 'mining' ? 'active' : ''}" data-action="filter-cat" data-cat="mining">
+          ⛏️ 矿业 (${miningCount})
+        </button>
+        <button class="cat-chip ${state.categoryFilter === 'star' ? 'active' : ''}" data-action="filter-cat" data-cat="star">
+          ⭐ STAR (${starCount})
+        </button>
         ${SCENARIO_CATEGORIES.map((c) => {
           const cnt = c.id === 'interview' ? interviewCount : lifeCount;
           return `<button class="cat-chip ${state.categoryFilter === c.id ? 'active' : ''}" data-action="filter-cat" data-cat="${c.id}">
-            ${c.icon} ${c.name} (${cnt})
+            ${c.icon} ${c.id === 'interview' ? '面试' : '生活'} (${cnt})
           </button>`;
         }).join('')}
       </div>
@@ -366,7 +490,7 @@ function renderHomeView(stats, settings, liveAi) {
           const diffInfo = DIFFICULTY_LEVELS[sc.difficulty] || DIFFICULTY_LEVELS.normal;
           const best = bestScoreMap[sc.id];
           return `
-          <div class="scenario-card" role="button" tabindex="0" data-action="open-prep" data-scenario-id="${sc.id}">
+          <div class="scenario-card ${sc.track === 'mining' ? 'mining-highlight' : ''}" role="button" tabindex="0" data-action="open-prep" data-scenario-id="${sc.id}">
             <div class="sc-head">
               <div class="sc-icon-box">${sc.icon}</div>
               <div class="sc-title-group">
@@ -377,6 +501,7 @@ function renderHomeView(stats, settings, liveAi) {
                 <div class="sc-title-en">${escapeHtml(sc.titleEn)}</div>
               </div>
             </div>
+            ${sc.badge ? `<div class="sc-track-badge ${sc.track === 'mining' ? 'track-mining' : sc.track === 'star' ? 'track-star' : 'track-new'}">${escapeHtml(sc.badge)}</div>` : ''}
             <div class="sc-goal-preview">🎯 ${escapeHtml(sc.goals?.[0] || '')}</div>
             <div class="sc-foot">
               <span>👤 ${escapeHtml(sc.roleName)}</span>
@@ -397,6 +522,374 @@ function renderHomeView(stats, settings, liveAi) {
         })
         .join('')}
     </div>
+  `;
+}
+
+// ==================== 视图 1.5：专项特训室（表达三档升级 + 听力跟读文字版） ====================
+
+function getFilteredUpgradeItems() {
+  return state.upgradeCategory === 'all'
+    ? EXPRESSION_UPGRADE_BANK
+    : EXPRESSION_UPGRADE_BANK.filter((item) => item.category === state.upgradeCategory);
+}
+
+function getDictationPool() {
+  if (state.dictSource === 'expressions') {
+    const saved = getSavedExpressions().filter((e) => e.phrase && e.phrase.split(/\s+/).length >= 3);
+    return saved.map((e, i) => ({
+      id: `expr_dic_${e.id || i}`,
+      category: 'expressions',
+      categoryLabel: '⭐ 个人表达库',
+      difficulty: 'normal',
+      en: e.phrase,
+      zh: e.meaning || e.scenarioTitle || '个人收藏表达',
+      tip: '来自你的个人表达库，熟听熟写强化肌肉记忆！',
+      focusWords: []
+    }));
+  }
+  return state.dictCategory === 'all'
+    ? DICTATION_BANK
+    : DICTATION_BANK.filter((d) => d.category === state.dictCategory);
+}
+
+function renderStudioView(stats, settings, liveAi) {
+  const activeTtsId = getActiveSpeakingId();
+  return `
+    <div class="page-title-bar">
+      <h1>⚡ 专项特训室</h1>
+      <span class="stat-pill ${liveAi ? 'ai-live' : 'ai-demo'}">${liveAi ? '✨ AI 实时指导' : '🎭 演示可体验'}</span>
+    </div>
+
+    <div class="segmented-tabs">
+      <button class="seg-tab ${state.studioTab === 'upgrade' ? 'active' : ''}" data-action="set-studio-tab" data-tab="upgrade">
+        ✨ 表达升级训练
+      </button>
+      <button class="seg-tab ${state.studioTab === 'dictation' ? 'active' : ''}" data-action="set-studio-tab" data-tab="dictation">
+        🎧 听力跟读 (文字版)
+      </button>
+    </div>
+
+    ${
+      state.studioTab === 'upgrade'
+        ? renderUpgradeTrainer(stats, liveAi, activeTtsId)
+        : renderDictationTrainer(stats, activeTtsId)
+    }
+  `;
+}
+
+function renderUpgradeTrainer(stats, liveAi, activeTtsId) {
+  const items = getFilteredUpgradeItems();
+  const safeIdx = items.length ? state.upgradeIndex % items.length : 0;
+  const currentItem = state.upgradeMode === 'bank' ? items[safeIdx] : null;
+  const res = state.upgradeResult;
+
+  return `
+    <div class="duo-card" style="margin-bottom:12px;padding:12px 14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:9px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          ${[
+            { id: 'all', label: '全部题库' },
+            { id: 'mining', label: '⛏️ 矿业' },
+            { id: 'interview', label: '💼 面试' },
+            { id: 'life', label: '✈️ 生活' }
+          ]
+            .map(
+              (c) => `
+            <button class="tiny-pill-btn ${state.upgradeMode === 'bank' && state.upgradeCategory === c.id ? 'saved' : ''}" data-action="set-upgrade-cat" data-cat="${c.id}">${c.label}</button>`
+            )
+            .join('')}
+        </div>
+        <button class="tiny-pill-btn ${state.upgradeMode === 'custom' ? 'saved' : ''}" data-action="toggle-upgrade-mode">
+          ${state.upgradeMode === 'custom' ? '← 返回题库' : '✍️ 自由命题'}
+        </button>
+      </div>
+      <div style="font-size:12px;color:var(--text-muted);font-weight:700">
+        已完成升级训练 <strong>${stats.upgradeCount}</strong> 句 · 个人表达库 <strong>${stats.expressionCount}</strong> 条 · 先写你的版本，再对比三档差距！
+      </div>
+    </div>
+
+    <section class="duo-card" style="margin-bottom:14px">
+      ${
+        state.upgradeMode === 'bank' && currentItem
+          ? `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span class="sc-track-badge ${currentItem.category === 'mining' ? 'track-mining' : currentItem.category === 'interview' ? 'track-star' : 'track-new'}" style="margin:0">${escapeHtml(currentItem.categoryLabel)}</span>
+                <span style="font-size:12px;color:var(--text-muted);font-weight:700">${escapeHtml(currentItem.scene)}</span>
+              </div>
+              <span style="font-size:12px;font-weight:800;color:var(--brand-hover)">${safeIdx + 1} / ${items.length}</span>
+            </div>
+
+            <div class="upgrade-prompt-box">
+              <div class="upgrade-prompt-label">请先用你自己的英文表达这句话：</div>
+              <div class="upgrade-prompt-zh">「${escapeHtml(currentItem.zhIntent)}」</div>
+              ${
+                currentItem.hintKeywords?.length
+                  ? `<div class="hint-kw-wrap" style="margin-top:9px;margin-bottom:0">
+                      ${currentItem.hintKeywords
+                        .map((kw) => `<button class="kw-chip" data-action="append-upgrade-kw" data-word="${escapeHtml(kw)}">+ ${escapeHtml(kw)}</button>`)
+                        .join('')}
+                    </div>`
+                  : ''
+              }
+            </div>
+          `
+          : `
+            <div class="form-group">
+              <label class="form-label">你想表达的中文意思（自由命题）</label>
+              <input id="upgrade-custom-zh" class="form-input" placeholder="例如：我想确认这个岗位是否提供海外安家补贴" value="${escapeHtml(state.upgradeCustomZh)}" />
+            </div>
+          `
+      }
+
+      <div class="form-group" style="margin-top:12px;margin-bottom:10px">
+        <label class="form-label" for="upgrade-draft-input">你的英文版本（不用追求完美，先写出来再升级！）</label>
+        <textarea id="upgrade-draft-input" class="form-input auto-tall-textarea" rows="3" placeholder="Write your own English version here...">${escapeHtml(state.upgradeDraft)}</textarea>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn-3d btn-primary" style="flex:1;min-width:170px" data-action="submit-upgrade" ${state.upgradeLoading ? 'disabled' : ''}>
+          ${state.upgradeLoading ? '⏳ 正在生成三档升级...' : '✨ 生成三档升级与点评'}
+        </button>
+        ${
+          state.upgradeMode === 'bank'
+            ? `<button class="btn-3d btn-outline btn-sm" data-action="next-upgrade-item">下一题 →</button>`
+            : ''
+        }
+      </div>
+    </section>
+
+    ${
+      res
+        ? `<section class="duo-card upgrade-result-card">
+            <div class="upgrade-draft-eval">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:5px">
+                <span style="font-weight:900;font-size:13.5px;color:var(--text-main)">🎯 你的版本定级：<span class="tier-badge tier-${res.draftTier === '地道版' ? 'native' : res.draftTier === '自然版' ? 'natural' : 'basic'}">${escapeHtml(res.draftTier)}</span></span>
+                <span style="font-size:11.5px;color:var(--text-muted)">${res.isDemo ? '演示模式评估' : '✨ AI 实时评估'}</span>
+              </div>
+              <div style="font-size:13px;color:var(--text-secondary)">${escapeHtml(res.draftComment)}</div>
+              ${
+                res.corrections?.length
+                  ? `<div style="margin-top:7px;display:flex;flex-wrap:wrap;gap:6px">
+                      ${res.corrections
+                        .map((c) => `<span class="corr-inline-chip">${escapeHtml(c.original)} → ${escapeHtml(c.corrected)}</span>`)
+                        .join('')}
+                    </div>`
+                  : ''
+              }
+            </div>
+
+            <div class="tier-ladder">
+              ${[
+                { key: 'basic', badge: 'Lv.1 能懂', cls: 'basic' },
+                { key: 'natural', badge: 'Lv.2 自然', cls: 'natural' },
+                { key: 'native', badge: 'Lv.3 地道', cls: 'native' }
+              ]
+                .map((tk) => {
+                  const t = res.tiers?.[tk.key];
+                  if (!t) return '';
+                  const saved = isExpressionSaved(t.en);
+                  const ttsId = `upg_${tk.key}`;
+                  const speaking = activeTtsId === ttsId;
+                  return `
+                  <div class="tier-card tier-card-${tk.cls}">
+                    <div class="tier-card-head">
+                      <span class="tier-badge tier-${tk.cls}">${tk.badge}</span>
+                      <div style="display:flex;gap:6px">
+                        <button class="tiny-pill-btn ${speaking ? 'saved' : ''}" data-action="speak-text" data-tts-id="${ttsId}" data-text="${escapeHtml(t.en)}">${speaking ? '⏹' : '🔊 朗读'}</button>
+                        <button
+                          class="tiny-pill-btn ${saved ? 'saved' : ''}"
+                          data-action="toggle-save-expr"
+                          data-phrase="${escapeHtml(t.en)}"
+                          data-meaning="${escapeHtml(currentItem?.zhIntent || state.upgradeCustomZh || '表达升级句式')}"
+                          data-example="${escapeHtml(t.note || '')}"
+                          data-scenario-title="${escapeHtml(currentItem?.scene || '表达升级训练')}"
+                          data-tier="${escapeHtml(t.label)}"
+                          data-source-type="upgrade"
+                        >${saved ? '★ 已存库' : '☆ 存表达库'}</button>
+                      </div>
+                    </div>
+                    <div class="tier-en">${renderTappableEnglish(t.en)}</div>
+                    ${t.note ? `<div class="tier-note">💡 ${escapeHtml(t.note)}</div>` : ''}
+                  </div>`;
+                })
+                .join('')}
+            </div>
+
+            ${
+              res.diffPoints?.length
+                ? `<div class="upgrade-diff-box">
+                    <div style="font-weight:900;font-size:13px;color:#1e3a8a;margin-bottom:5px">🔍 三档核心差别拆解</div>
+                    <ul>
+                      ${res.diffPoints.map((dp) => `<li>${escapeHtml(dp)}</li>`).join('')}
+                    </ul>
+                  </div>`
+                : ''
+            }
+          </section>`
+        : ''
+    }
+  `;
+}
+
+function renderDictationTrainer(stats, activeTtsId) {
+  const pool = getDictationPool();
+  const safeIdx = pool.length ? state.dictIndex % pool.length : 0;
+  const item = pool[safeIdx] || null;
+  const isPlaying = item && activeTtsId === `dic_play_${item.id}`;
+  const res = state.dictResult;
+
+  const wordCount = item ? item.en.trim().split(/\s+/).length : 0;
+  const initialsHint = item
+    ? item.en
+        .trim()
+        .split(/\s+/)
+        .map((w) => w.replace(/[^A-Za-z']/g, '').slice(0, 1) + '___')
+        .join(' ')
+    : '';
+
+  return `
+    <div class="duo-card" style="margin-bottom:12px;padding:12px 14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          ${[
+            { id: 'all', label: '全部 (24)' },
+            { id: 'mining', label: '⛏️ 矿业' },
+            { id: 'interview', label: '💼 面试' },
+            { id: 'life', label: '✈️ 生活' }
+          ]
+            .map(
+              (c) => `<button class="tiny-pill-btn ${state.dictSource === 'bank' && state.dictCategory === c.id ? 'saved' : ''}" data-action="set-dict-cat" data-cat="${c.id}">${c.label}</button>`
+            )
+            .join('')}
+        </div>
+        <button class="tiny-pill-btn ${state.dictSource === 'expressions' ? 'saved' : ''}" data-action="toggle-dict-source">
+          ${state.dictSource === 'expressions' ? '← 内置题库' : '⭐ 练表达库'}
+        </button>
+      </div>
+      <div style="font-size:12px;color:var(--text-muted);font-weight:700">
+        已听写 <strong>${stats.dictationCount}</strong> 句 · 平均准确率 <strong>${stats.dictationCount ? `${stats.avgDictationAccuracy}%` : '--'}</strong> · 不用麦克风，练听力+拼写双提升！
+      </div>
+    </div>
+
+    ${
+      !item
+        ? `<div class="duo-card" style="text-align:center;padding:28px 16px;color:var(--text-muted)">
+            ${renderSealMascot('empty', 56)}
+            <p style="font-weight:800;margin:10px 0 6px">你的表达库里还没有 3 个词以上的完整句子</p>
+            <p style="font-size:12.5px;margin:0 0 12px">先去表达升级或对话中收藏几句地道短语，再来听写复习吧！</p>
+            <button class="btn-3d btn-primary btn-sm" data-action="toggle-dict-source">切换回内置 24 句题库</button>
+          </div>`
+        : `
+          <section class="duo-card dictation-card" style="margin-bottom:14px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span class="sc-track-badge ${item.category === 'mining' ? 'track-mining' : 'track-star'}" style="margin:0">${escapeHtml(item.categoryLabel)}</span>
+                <span class="diff-badge diff-${item.difficulty || 'normal'}">${DIFFICULTY_LEVELS[item.difficulty || 'normal']?.label || '正常'}</span>
+              </div>
+              <span style="font-size:12px;font-weight:800;color:var(--blue)">${safeIdx + 1} / ${pool.length}</span>
+            </div>
+
+            <div class="dict-player-box">
+              <button class="dict-play-btn ${isPlaying ? 'playing' : ''}" data-action="play-dictation">
+                <span class="dict-play-icon">${isPlaying ? '⏹' : '🔊'}</span>
+                <span>${isPlaying ? '播放中 · 点击停止' : '点击播放英文原句'}</span>
+                ${isPlaying ? `<span class="wave-bars"><i></i><i></i><i></i><i></i></span>` : ''}
+              </button>
+              <div class="dict-speed-row">
+                ${[0.75, 0.9, 1.0, 1.15]
+                  .map(
+                    (spd) => `<button class="tiny-pill-btn ${state.dictRate === spd ? 'saved' : ''}" data-action="set-dict-rate" data-rate="${spd}">${spd}x</button>`
+                  )
+                  .join('')}
+              </div>
+              <div class="dict-hint-btns">
+                <button class="tiny-pill-btn" data-action="set-dict-hint" data-level="1">🧩 词数与首字母</button>
+                <button class="tiny-pill-btn" data-action="set-dict-hint" data-level="2">🇨🇳 看中文意思</button>
+                <button class="tiny-pill-btn" data-action="peek-dictation">👁️ 偷看3秒原文</button>
+              </div>
+
+              ${
+                state.dictHintLevel >= 1
+                  ? `<div class="dict-hint-box">共 <strong>${wordCount}</strong> 词：<code>${escapeHtml(initialsHint)}</code></div>`
+                  : ''
+              }
+              ${
+                state.dictHintLevel >= 2
+                  ? `<div class="dict-hint-box" style="background:#eff6ff;border-color:#bfdbfe;color:#1e40af">中文：${escapeHtml(item.zh)}</div>`
+                  : ''
+              }
+              ${
+                state.dictPeekOpen
+                  ? `<div class="dict-hint-box" style="background:#fffbeb;border-color:#fde68a;color:#92400e;font-weight:800">${escapeHtml(item.en)}</div>`
+                  : ''
+              }
+            </div>
+
+            <div class="form-group" style="margin-top:12px;margin-bottom:10px">
+              <label class="form-label" for="dictation-input-box">打字复述你听到的英文（忽略大小写与标点）：</label>
+              <textarea id="dictation-input-box" class="form-input" rows="2" placeholder="Type exactly what you hear...">${escapeHtml(state.dictInput)}</textarea>
+            </div>
+
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn-3d btn-primary" style="flex:1;min-width:150px" data-action="check-dictation">✅ 提交比对纠错</button>
+              <button class="btn-3d btn-outline btn-sm" data-action="next-dictation">下一句 →</button>
+            </div>
+          </section>
+
+          ${
+            res
+              ? `<section class="duo-card dict-result-card">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+                    <div style="display:flex;align-items:center;gap:8px">
+                      <span class="dict-score-badge ${res.accuracy >= 85 ? 'high' : res.accuracy >= 65 ? 'mid' : 'low'}">${res.accuracy}% 准确</span>
+                      <span style="font-size:12.5px;color:var(--text-secondary);font-weight:700">命中 ${res.matchedCount}/${res.totalExpected} 词</span>
+                    </div>
+                    <button
+                      class="tiny-pill-btn ${isExpressionSaved(item.en) ? 'saved' : ''}"
+                      data-action="toggle-save-expr"
+                      data-phrase="${escapeHtml(item.en)}"
+                      data-meaning="${escapeHtml(item.zh)}"
+                      data-example="${escapeHtml(item.tip || '')}"
+                      data-scenario-title="听力跟读精选"
+                      data-source-type="dictation"
+                    >${isExpressionSaved(item.en) ? '★ 已收藏' : '☆ 收藏原句'}</button>
+                  </div>
+
+                  <div class="diff-legend">
+                    <span><i class="dot-ok"></i>正确</span>
+                    <span><i class="dot-typo"></i>拼写偏差</span>
+                    <span><i class="dot-miss"></i>漏听</span>
+                    <span><i class="dot-extra"></i>多词</span>
+                  </div>
+
+                  <div class="diff-token-stream">
+                    ${res.tokens
+                      .map((tk) => {
+                        if (tk.status === 'correct') {
+                          return `<span class="dtk dtk-ok">${escapeHtml(tk.expected)}</span>`;
+                        }
+                        if (tk.status === 'typo') {
+                          return `<span class="dtk dtk-typo" title="你写了：${escapeHtml(tk.actual)}"><s>${escapeHtml(tk.actual)}</s>→${escapeHtml(tk.expected)}</span>`;
+                        }
+                        if (tk.status === 'missing') {
+                          return `<span class="dtk dtk-miss">${escapeHtml(tk.expected)}</span>`;
+                        }
+                        return `<span class="dtk dtk-extra"><s>${escapeHtml(tk.actual)}</s></span>`;
+                      })
+                      .join('')}
+                  </div>
+
+                  <div class="dict-ref-box">
+                    <div style="font-weight:800;font-size:14.5px;color:#0f172a">${renderTappableEnglish(item.en)}</div>
+                    <div style="font-size:12.8px;color:var(--text-secondary);margin-top:3px">${escapeHtml(item.zh)}</div>
+                    ${item.tip ? `<div style="font-size:12px;color:#0f766e;margin-top:5px">🎧 听力贴士：${escapeHtml(item.tip)}</div>` : ''}
+                  </div>
+                </section>`
+              : ''
+          }
+        `
+    }
   `;
 }
 
@@ -424,12 +917,11 @@ function renderChatView(settings, liveAi) {
           </div>
           <div class="chat-role-sub">对话角色：${escapeHtml(scenario.roleName)} · ${escapeHtml(scenario.roleTitle)}</div>
         </div>
-        <button
-          class="btn-3d ${userTurnCount >= 1 ? 'btn-amber' : 'btn-outline'} chat-finish-btn"
+        <button class="chat-finish-btn btn-3d ${userTurnCount >= 1 ? 'btn-amber' : 'btn-outline'}"
           data-action="finish-session"
           ${sess.reviewing || sess.sending ? 'disabled' : ''}
         >
-          ${sess.reviewing ? '生成复盘中...' : '🏁 结束练习'}
+          ${sess.reviewing ? '复盘中...' : '🏁 结束复盘'}
         </button>
       </div>
 
@@ -524,7 +1016,7 @@ function renderChatView(settings, liveAi) {
           id="chat-input-box"
           class="chat-textarea"
           rows="1"
-          placeholder="用英文打字回答... (Enter 发送，Shift+Enter 换行)"
+          placeholder="用英文打字回答… (Enter发送)"
           ${sess.sending || sess.reviewing ? 'disabled' : ''}
         ></textarea>
         <button
@@ -1028,17 +1520,17 @@ function renderRecordsView(stats) {
 
   return `
     <div class="page-title-bar">
-      <h1>📈 学习记录与进步趋势</h1>
+      <h1>📊 学习数据与能力雷达</h1>
     </div>
 
     <div class="stats-4-grid">
       <div class="stat-tile">
-        <div class="stat-tile-val" style="color:var(--brand-hover)">${stats.totalSessions}</div>
-        <div class="stat-tile-label">累计完成场次</div>
-      </div>
-      <div class="stat-tile">
         <div class="stat-tile-val" style="color:#d97706">🔥 ${stats.streakDays}</div>
         <div class="stat-tile-label">连续练习天数</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-tile-val" style="color:var(--brand-hover)">${stats.weeklyCompleted}/${stats.weeklyGoal}</div>
+        <div class="stat-tile-label">本周目标次数</div>
       </div>
       <div class="stat-tile">
         <div class="stat-tile-val" style="color:var(--blue)">${stats.totalWords}</div>
@@ -1050,8 +1542,64 @@ function renderRecordsView(stats) {
       </div>
     </div>
 
+    <!-- 本周目标进度 + 近7天打卡条 -->
     <section class="duo-card" style="margin-bottom:14px">
-      <h2 class="section-h2"><span>📊 历次练习分数趋势图</span></h2>
+      <div class="section-h2">
+        <span>🎯 本周目标进度与 7 日打卡</span>
+        <span style="font-size:12.5px;font-weight:900;color:${stats.weeklyProgressPct >= 100 ? '#059669' : 'var(--blue)'}">${stats.weeklyProgressPct}%</span>
+      </div>
+      <div class="weekly-goal-track">
+        <div class="weekly-goal-fill" style="width:${stats.weeklyProgressPct}%"></div>
+      </div>
+      <div class="streak-7-grid">
+        ${(stats.last7Days || [])
+          .map(
+            (d) => `
+          <div class="streak-day-cell ${d.active ? 'active' : ''}">
+            <div class="sdc-dot">${d.active ? '✓' : '·'}</div>
+            <div class="sdc-label">${d.label}</div>
+            <div class="sdc-cnt">${d.count > 0 ? `${d.count}次` : '-'}</div>
+          </div>`
+          )
+          .join('')}
+      </div>
+      <div class="mini-kpi-strip">
+        <span>💬 对话 <strong>${stats.totalSessions}</strong> 场</span>
+        <span>✨ 表达升级 <strong>${stats.upgradeCount}</strong> 次</span>
+        <span>🎧 听力跟读 <strong>${stats.dictationCount}</strong> 句</span>
+        <span>📕 表达库 <strong>${stats.expressionCount}</strong> 条</span>
+      </div>
+    </section>
+
+    <!-- 四维能力雷达图 -->
+    <section class="duo-card" style="margin-bottom:14px">
+      <h2 class="section-h2"><span>🕸️ 四维能力雷达图（流利/准确/词汇/互动）</span></h2>
+      ${renderAbilityRadarSvg(stats.radarAverages, stats.latestRadar)}
+    </section>
+
+    <!-- 错误类型趋势 -->
+    <section class="duo-card" style="margin-bottom:14px">
+      <div class="section-h2">
+        <span>📉 错误类型变化趋势</span>
+        <button class="tiny-pill-btn" data-action="nav" data-route="notebook">去复习错题 →</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--text-secondary);background:var(--bg-subtle);padding:8px 11px;border-radius:11px;margin-bottom:8px">
+        ${escapeHtml(stats.errorTrendSummary)}
+      </div>
+      ${renderErrorTrendSvg(stats.errorTrend)}
+      ${
+        stats.topErrorTypes.length > 0
+          ? `<div class="err-stat-chips" style="margin-top:10px;margin-bottom:0">
+              ${stats.topErrorTypes
+                .map((et) => `<span class="err-stat-chip">${escapeHtml(et.type)} · 累计 ${et.count} 次</span>`)
+                .join('')}
+            </div>`
+          : ''
+      }
+    </section>
+
+    <section class="duo-card" style="margin-bottom:14px">
+      <h2 class="section-h2"><span>📈 历次练习分数趋势图</span></h2>
       <div class="trend-metric-pills">
         ${metricTabs
           .map(
@@ -1066,22 +1614,6 @@ function renderRecordsView(stats) {
       </div>
       ${renderTrendChartSvg(stats.trendPoints, state.trendMetric)}
     </section>
-
-    ${
-      stats.topErrorTypes.length > 0
-        ? `<section class="duo-card" style="margin-bottom:14px">
-            <h2 class="section-h2">
-              <span>🎯 你的高频薄弱点统计</span>
-              <button class="tiny-pill-btn" data-action="nav" data-route="notebook">去错题本攻克 →</button>
-            </h2>
-            <div class="err-stat-chips" style="margin-bottom:0">
-              ${stats.topErrorTypes
-                .map((et) => `<span class="err-stat-chip">${escapeHtml(et.type)} · 累计 ${et.count} 次</span>`)
-                .join('')}
-            </div>
-          </section>`
-        : ''
-    }
 
     <section class="duo-card">
       <div class="section-h2">
@@ -1140,28 +1672,48 @@ function renderNotebookView(stats) {
 
   return `
     <div class="page-title-bar">
-      <h1>📕 表达本与错题本</h1>
+      <h1>📕 错题复习与个人表达库</h1>
     </div>
 
     <div class="segmented-tabs">
       <button class="seg-tab ${state.notebookTab === 'mistakes' ? 'active' : ''}" data-action="set-notebook-tab" data-tab="mistakes">
-        🔧 自动错题本 (${stats.unmasteredMistakeCount} 待攻克)
+        🧠 错题智能复习 (${stats.dueMistakeCount} 今日到期)
       </button>
       <button class="seg-tab ${state.notebookTab === 'expressions' ? 'active' : ''}" data-action="set-notebook-tab" data-tab="expressions">
-        ⭐ 收藏表达本 (${expressions.length})
+        ⭐ 个人表达库 (${expressions.length})
       </button>
     </div>
 
     ${
       state.notebookTab === 'mistakes'
-        ? renderMistakesSection(mistakes)
+        ? renderMistakesSection(mistakes, stats)
         : renderExpressionsSection(expressions)
     }
   `;
 }
 
-function renderMistakesSection(mistakes) {
-  const allTypes = ['all', '中式英语', '介词', '时态', '语法', '单复数', '冠词'];
+function formatSrsStageBadge(m) {
+  if (m.mastered || (m.reviewStage || 0) >= 3) {
+    return `<span class="srs-pill srs-done">✅ 已掌握</span>`;
+  }
+  const stage = m.reviewStage || 0;
+  const isDue = new Date(m.nextReviewAt).getTime() <= Date.now();
+  if (isDue) {
+    return `<span class="srs-pill srs-due">⏰ 今日待检 · 第${stage + 1}阶</span>`;
+  }
+  const nextDays = Math.max(1, Math.ceil((new Date(m.nextReviewAt).getTime() - Date.now()) / 86400000));
+  return `<span class="srs-pill srs-wait">📅 ${nextDays}天后复测 (${SRS_INTERVALS[Math.min(stage - 1, 2)] || 1}d)</span>`;
+}
+
+function renderMistakesSection(mistakes, stats) {
+  const allTypes = ['all', '中式英语', '介词', '时态', '语法', '单复数', '冠词', '表达优化'];
+  const dueList = getDueMistakes();
+  const clusters = getMistakeClusters();
+  const stage0 = mistakes.filter((m) => !m.mastered && (m.reviewStage || 0) === 0).length;
+  const stage1 = mistakes.filter((m) => !m.mastered && m.reviewStage === 1).length;
+  const stage2 = mistakes.filter((m) => !m.mastered && m.reviewStage === 2).length;
+  const masteredCnt = mistakes.filter((m) => m.mastered).length;
+
   let list = mistakes;
   if (state.mistakeStatusFilter === 'pending') {
     list = list.filter((m) => !m.mastered);
@@ -1173,90 +1725,165 @@ function renderMistakesSection(mistakes) {
   }
 
   return `
+    <!-- 艾宾浩斯每日复习任务卡 -->
+    <section class="srs-hero-card">
+      <div class="srs-hero-top">
+        <div>
+          <div class="srs-hero-kicker">艾宾浩斯间隔复习队列（1天 → 3天 → 7天）</div>
+          <div class="srs-hero-title">
+            今日待复习 <strong>${dueList.length}</strong> 道同类新题检验
+          </div>
+          <div class="srs-stage-strip">
+            <span>今日/1天阶 <b>${stage0}</b></span>
+            <span>3天阶 <b>${stage1}</b></span>
+            <span>7天阶 <b>${stage2}</b></span>
+            <span>已掌握 <b>${masteredCnt}</b></span>
+          </div>
+        </div>
+        <div class="srs-hero-cta">
+          ${
+            dueList.length > 0
+              ? `<button class="btn-3d btn-primary btn-sm" data-action="start-srs-queue">🧠 开始今日复习</button>`
+              : mistakes.length === 0
+              ? `<button class="btn-3d btn-amber btn-sm" data-action="seed-demo-mistakes">🎭 载入示例错题</button>`
+              : `<span class="srs-pill srs-done" style="padding:7px 11px;font-size:12px">🎉 今日已清零</span>`
+          }
+        </div>
+      </div>
+    </section>
+
     <div class="duo-card" style="margin-bottom:12px;padding:12px 14px">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">
         <div style="display:flex;gap:6px">
-          <button class="tiny-pill-btn ${state.mistakeStatusFilter === 'pending' ? 'saved' : ''}" data-action="set-mistake-status" data-status="pending">待攻克</button>
-          <button class="tiny-pill-btn ${state.mistakeStatusFilter === 'mastered' ? 'saved' : ''}" data-action="set-mistake-status" data-status="mastered">已掌握</button>
-          <button class="tiny-pill-btn ${state.mistakeStatusFilter === 'all' ? 'saved' : ''}" data-action="set-mistake-status" data-status="all">全部 (${mistakes.length})</button>
+          <button class="tiny-pill-btn ${state.mistakeViewMode === 'cluster' ? 'saved' : ''}" data-action="set-mistake-view" data-mode="cluster">🗂 按类型聚类</button>
+          <button class="tiny-pill-btn ${state.mistakeViewMode === 'list' ? 'saved' : ''}" data-action="set-mistake-view" data-mode="list">📋 全部列表</button>
         </div>
-        <button class="tiny-pill-btn ${state.quizMaskMode ? 'saved' : ''}" data-action="toggle-quiz-mask">
-          🎯 ${state.quizMaskMode ? '遮罩自测中（点击绿块揭晓）' : '开启遮罩改错自测'}
-        </button>
+        ${
+          state.mistakeViewMode === 'list'
+            ? `<button class="tiny-pill-btn ${state.quizMaskMode ? 'saved' : ''}" data-action="toggle-quiz-mask">
+                🎯 ${state.quizMaskMode ? '遮罩自测中' : '遮罩改错'}
+              </button>`
+            : `<span style="font-size:11.5px;color:var(--text-muted);font-weight:700">共 ${clusters.length} 大类 · ${stats.unmasteredMistakeCount} 待攻克</span>`
+        }
       </div>
 
-      <div style="display:flex;gap:6px;overflow-x:auto;padding-bottom:2px">
-        ${allTypes
-          .map(
-            (t) => `
-          <button class="tiny-pill-btn ${state.mistakeTypeFilter === t ? 'saved' : ''}" style="flex-shrink:0" data-action="set-mistake-type" data-type="${t}">
-            ${t === 'all' ? '全部类型' : t}
-          </button>`
-          )
-          .join('')}
-      </div>
+      ${
+        state.mistakeViewMode === 'list'
+          ? `
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+              <button class="tiny-pill-btn ${state.mistakeStatusFilter === 'pending' ? 'saved' : ''}" data-action="set-mistake-status" data-status="pending">待攻克</button>
+              <button class="tiny-pill-btn ${state.mistakeStatusFilter === 'mastered' ? 'saved' : ''}" data-action="set-mistake-status" data-status="mastered">已掌握</button>
+              <button class="tiny-pill-btn ${state.mistakeStatusFilter === 'all' ? 'saved' : ''}" data-action="set-mistake-status" data-status="all">全部 (${mistakes.length})</button>
+            </div>
+            <div style="display:flex;gap:6px;overflow-x:auto;padding-bottom:2px">
+              ${allTypes
+                .map(
+                  (t) => `
+                <button class="tiny-pill-btn ${state.mistakeTypeFilter === t ? 'saved' : ''}" style="flex-shrink:0" data-action="set-mistake-type" data-type="${t}">
+                  ${t === 'all' ? '全部类型' : t}
+                </button>`
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
     </div>
 
     ${
-      list.length === 0
+      mistakes.length === 0
         ? `<div class="duo-card" style="text-align:center;padding:28px 16px;color:var(--text-muted)">
             ${renderSealMascot('happy', 60)}
-            <p style="font-weight:700;margin:10px 0 6px">当前筛选下没有错题记录</p>
-            <p style="font-size:12.5px;margin:0">每次对话练习中检出的语法与中式英语问题，都会自动归集到这里帮你反复巩固。</p>
+            <p style="font-weight:800;margin:10px 0 6px">错题本目前还是空的</p>
+            <p style="font-size:12.5px;margin:0 0 14px">在对话或表达升级中犯下的语法/中式英语错题都会自动按类型聚类并排入 1/3/7 天艾宾浩斯复习队列。</p>
+            <button class="btn-3d btn-amber btn-sm" data-action="seed-demo-mistakes">🎭 一键载入 4 条矿业高频示例错题体验复习</button>
           </div>`
-        : `<div style="display:flex;flex-direction:column;gap:10px">
-            ${list
-              .map((m) => {
-                const isRevealed = !state.quizMaskMode || Boolean(state.revealedQuizIds[m.id]);
+        : state.mistakeViewMode === 'cluster'
+        ? `<div class="cluster-list">
+            ${clusters
+              .map((cl) => {
+                const isOpen = state.expandedClusters[cl.type] !== false;
                 return `
-                <div class="duo-card" style="padding:13px 14px">
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      <span class="corr-type-tag">${escapeHtml(m.type)}</span>
-                      <span style="font-size:11.5px;color:var(--text-muted);font-weight:700">来自：${escapeHtml(m.scenarioTitle)}</span>
-                      ${m.hitCount > 1 ? `<span style="font-size:11px;background:#fef3c7;color:#b45309;padding:1px 7px;border-radius:99px;font-weight:800">重复 ${m.hitCount} 次</span>` : ''}
+                <div class="duo-card cluster-card">
+                  <button class="cluster-head" data-action="toggle-cluster" data-type="${escapeHtml(cl.type)}">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      <span class="corr-type-tag">${escapeHtml(cl.type)}</span>
+                      <span style="font-weight:900;font-size:14.5px;color:var(--text-main)">${cl.items.length} 条错题</span>
+                      <span style="font-size:11.5px;color:var(--text-muted);font-weight:700">累计踩坑 ${cl.totalHits} 次</span>
                     </div>
-                    <div style="display:flex;gap:6px">
-                      <button class="tiny-pill-btn" data-action="speak-text" data-tts-id="mk_tts_${m.id}" data-text="${escapeHtml(m.corrected)}">🔊</button>
-                      <button class="tiny-pill-btn ${m.mastered ? 'saved' : ''}" data-action="toggle-mistake-mastered" data-id="${m.id}">
-                        ${m.mastered ? '✓ 已掌握' : '标记掌握'}
-                      </button>
-                      <button class="tiny-pill-btn" data-action="delete-mistake" data-id="${m.id}">✕</button>
+                    <div style="display:flex;align-items:center;gap:7px">
+                      ${cl.dueCount > 0 ? `<span class="srs-pill srs-due">${cl.dueCount} 待检</span>` : ''}
+                      <span class="fb-chevron">${isOpen ? '▴' : '▾'}</span>
                     </div>
-                  </div>
-
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:7px">
-                    <span class="corr-wrong">${escapeHtml(m.original)}</span>
-                    <span class="corr-arrow">→</span>
-                    <span
-                      class="corr-right ${state.quizMaskMode ? 'quiz-masked' : ''} ${isRevealed ? 'revealed' : ''}"
-                      data-action="reveal-quiz-item"
-                      data-id="${m.id}"
-                      title="${state.quizMaskMode && !isRevealed ? '点击揭晓正确写法' : ''}"
-                    >${escapeHtml(m.corrected)}</span>
-                  </div>
-                  <div class="corr-reason">${escapeHtml(m.reason)}</div>
+                  </button>
+                  ${
+                    isOpen
+                      ? `<div class="cluster-body">
+                          ${cl.items.map((m) => renderSingleMistakeCard(m)).join('')}
+                        </div>`
+                      : ''
+                  }
                 </div>`;
               })
               .join('')}
+          </div>`
+        : list.length === 0
+        ? `<div class="duo-card" style="text-align:center;padding:24px;color:var(--text-muted)">当前筛选条件下没有错题记录。</div>`
+        : `<div style="display:flex;flex-direction:column;gap:10px">
+            ${list.map((m) => renderSingleMistakeCard(m)).join('')}
           </div>`
     }
   `;
 }
 
+function renderSingleMistakeCard(m) {
+  const isRevealed = !state.quizMaskMode || Boolean(state.revealedQuizIds[m.id]);
+  return `
+    <div class="mistake-item-box">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          ${formatSrsStageBadge(m)}
+          ${m.hitCount > 1 ? `<span style="font-size:11px;background:#fef3c7;color:#b45309;padding:1px 7px;border-radius:99px;font-weight:800">重复 ${m.hitCount} 次</span>` : ''}
+          <span style="font-size:11.2px;color:var(--text-muted);font-weight:700">${escapeHtml(m.scenarioTitle)}</span>
+        </div>
+        <div style="display:flex;gap:5px">
+          <button class="tiny-pill-btn" data-action="speak-text" data-tts-id="mk_tts_${m.id}" data-text="${escapeHtml(m.corrected)}">🔊</button>
+          <button class="tiny-pill-btn saved" data-action="drill-single-mistake" data-id="${m.id}">🧪 新题检验</button>
+          <button class="tiny-pill-btn" data-action="delete-mistake" data-id="${m.id}">✕</button>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+        <span class="corr-wrong">${escapeHtml(m.original)}</span>
+        <span class="corr-arrow">→</span>
+        <span
+          class="corr-right ${state.quizMaskMode ? 'quiz-masked' : ''} ${isRevealed ? 'revealed' : ''}"
+          data-action="reveal-quiz-item"
+          data-id="${m.id}"
+        >${escapeHtml(m.corrected)}</span>
+      </div>
+      <div class="corr-reason">${escapeHtml(m.reason)}</div>
+    </div>
+  `;
+}
+
 function renderExpressionsSection(expressions) {
   const q = state.exprSearch.trim().toLowerCase();
-  const filtered = q
-    ? expressions.filter(
-        (e) =>
-          e.phrase.toLowerCase().includes(q) ||
-          e.meaning.toLowerCase().includes(q) ||
-          (e.scenarioTitle || '').toLowerCase().includes(q)
-      )
-    : expressions;
+  const filtered = expressions.filter((e) => {
+    const matchText =
+      !q ||
+      e.phrase.toLowerCase().includes(q) ||
+      e.meaning.toLowerCase().includes(q) ||
+      (e.scenarioTitle || '').toLowerCase().includes(q);
+    const matchTier =
+      state.exprTierFilter === 'all' ||
+      (state.exprTierFilter === 'upgrade' && e.sourceType === 'upgrade') ||
+      (state.exprTierFilter === 'dictation' && e.sourceType === 'dictation') ||
+      (state.exprTierFilter === 'chat' && (!e.sourceType || e.sourceType === 'chat'));
+    return matchText && matchTier;
+  });
 
   return `
-    <div style="margin-bottom:12px">
+    <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px">
       <input
         type="search"
         id="expr-search-input"
@@ -1264,14 +1891,26 @@ function renderExpressionsSection(expressions) {
         placeholder="🔍 搜索已收藏的英文短语、地道句或中文含义..."
         value="${escapeHtml(state.exprSearch)}"
       />
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${[
+          { id: 'all', label: `全部 (${expressions.length})` },
+          { id: 'upgrade', label: '✨ 表达升级' },
+          { id: 'dictation', label: '🎧 听写精选' },
+          { id: 'chat', label: '💬 对话收藏' }
+        ]
+          .map(
+            (t) => `<button class="tiny-pill-btn ${state.exprTierFilter === t.id ? 'saved' : ''}" data-action="set-expr-tier" data-tier="${t.id}">${t.label}</button>`
+          )
+          .join('')}
+      </div>
     </div>
 
     ${
       filtered.length === 0
         ? `<div class="duo-card" style="text-align:center;padding:28px 16px;color:var(--text-muted)">
             ${renderSealMascot('empty', 60)}
-            <p style="font-weight:700;margin:10px 0 6px">${q ? '没有找到匹配的收藏表达' : '收藏表达本还是空的'}</p>
-            <p style="font-size:12.5px;margin:0">在对话纠错卡、点词查义弹窗或结束复盘报告中点击「☆ 收藏」，好词好句都会收进这里！</p>
+            <p style="font-weight:700;margin:10px 0 6px">${q ? '没有找到匹配的收藏表达' : '个人表达库当前筛选下为空'}</p>
+            <p style="font-size:12.5px;margin:0">在对话纠错、表达三档升级、听力跟读或查词弹窗中点击「☆ 收藏」，都会沉淀为你的专属表达库！</p>
           </div>`
         : `<div style="display:flex;flex-direction:column;gap:10px">
             ${filtered
@@ -1280,13 +1919,17 @@ function renderExpressionsSection(expressions) {
               <div class="duo-card" style="padding:13px 14px">
                 <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px">
                   <div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px">
+                      ${item.tier ? `<span class="tier-badge tier-${item.tier === '地道版' ? 'native' : item.tier === '自然版' ? 'natural' : 'basic'}">${escapeHtml(item.tier)}</span>` : ''}
+                      <span style="font-size:11px;color:var(--text-muted);font-weight:700">${escapeHtml(item.scenarioTitle)}</span>
+                    </div>
                     <div style="font-size:15.5px;font-weight:900;color:#1e3a8a">
                       ${renderTappableEnglish(item.phrase)}
                       ${item.phonetic ? `<span style="font-size:12px;font-weight:500;color:var(--text-muted);margin-left:6px">${escapeHtml(item.phonetic)}</span>` : ''}
                     </div>
                     <div style="font-size:13.2px;font-weight:700;color:var(--text-main);margin-top:4px">${escapeHtml(item.meaning)}</div>
                     ${item.example ? `<div style="font-size:12.5px;color:var(--text-secondary);margin-top:4px">💬 ${escapeHtml(item.example)}</div>` : ''}
-                    <div style="font-size:11px;color:var(--text-muted);margin-top:6px">来源：${escapeHtml(item.scenarioTitle)} · ${formatFriendlyDate(item.createdAt)}</div>
+                    <div style="font-size:11px;color:var(--text-muted);margin-top:6px">${formatFriendlyDate(item.createdAt)}</div>
                   </div>
                   <div style="display:flex;gap:6px;flex-shrink:0">
                     <button class="tiny-pill-btn" data-action="speak-text" data-tts-id="exp_book_${item.id}" data-text="${escapeHtml(item.phrase)}">🔊</button>
@@ -1329,10 +1972,10 @@ function renderSettingsView(settings, liveAi) {
         <label class="form-label">运行模式</label>
         <div class="segmented-tabs" style="margin-bottom:0">
           <button class="seg-tab ${settings.mode !== 'demo' ? 'active' : ''}" data-action="set-ai-mode" data-mode="auto">
-            ✨ AI 自由对话（填 Key 即用）
+            ✨ AI 自由对话
           </button>
           <button class="seg-tab ${settings.mode === 'demo' ? 'active' : ''}" data-action="set-ai-mode" data-mode="demo">
-            🎭 强制演示体验模式
+            🎭 演示体验模式
           </button>
         </div>
       </div>
@@ -1384,7 +2027,7 @@ function renderSettingsView(settings, liveAi) {
             type="${state.showApiKey ? 'text' : 'password'}"
             class="form-input"
             autocomplete="off"
-            placeholder="${escapeHtml(providerPreset.placeholderKey)}（未填则自动使用内置演示模式）"
+            placeholder="${escapeHtml(providerPreset.placeholderKey)}（粘贴 Key 即可）"
             value="${escapeHtml(settings.apiKey)}"
           />
           <button class="btn-3d btn-outline btn-sm" style="flex-shrink:0" data-action="toggle-show-key">
@@ -1473,6 +2116,22 @@ function renderSettingsView(settings, liveAi) {
         </div>
       </div>
 
+      <div class="form-group">
+        <label class="form-label">每周学习目标次数（对话 / 升级 / 听写 / 复习均计入）</label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${[3, 5, 7, 10]
+            .map(
+              (goal) => `
+            <button
+              class="btn-3d ${Number(settings.weeklyGoal || 5) === goal ? 'btn-primary' : 'btn-outline'} btn-sm"
+              data-action="set-weekly-goal"
+              data-goal="${goal}"
+            >每周 ${goal} 次</button>`
+            )
+            .join('')}
+        </div>
+      </div>
+
       <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px">
         <label style="display:flex;align-items:center;justify-content:space-between;background:var(--bg-subtle);padding:10px 13px;border-radius:13px;border:1.5px solid var(--border-card);cursor:pointer">
           <div>
@@ -1494,7 +2153,10 @@ function renderSettingsView(settings, liveAi) {
 
     <!-- 3. 手机安装 PWA 与本地数据备份 -->
     <section class="duo-card">
-      <h2 class="section-h2"><span>📱 手机安装与本地数据管理</span></h2>
+      <h2 class="section-h2"><span>📱 手机安装 PWA 与本地数据管理</span></h2>
+      <div style="background:var(--brand-soft);border:1.5px solid var(--brand-soft-border);border-radius:12px;padding:9px 12px;font-size:12.5px;color:#065f46;margin-bottom:12px">
+        ${state.isOnline ? '🟢 当前在线 · PWA 离线缓存已就绪（断网也可练演示对话/表达升级/听写/错题本）' : '📴 当前离线 · 正在使用本地 PWA 缓存运行'}
+      </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap">
         <button class="btn-3d btn-outline btn-sm" data-action="open-pwa-guide">📲 添加到手机主屏幕教程</button>
         <button class="btn-3d btn-outline btn-sm" data-action="export-data">📤 导出学习记录备份 (JSON)</button>
@@ -1747,6 +2409,81 @@ function renderModals(settings, liveAi) {
             </div>
           </div>
         </div></div>
+      </div>
+    `;
+  }
+
+  // 5. v2.0 艾宾浩斯同类新题检验弹窗
+  if (state.srsModal) {
+    const sm = state.srsModal;
+    const mk = sm.mistake;
+    const dr = sm.drill;
+    const res = sm.result;
+    const hasNext = sm.currentIdx + 1 < sm.queueIds.length;
+    html += `
+      <div class="modal-backdrop" data-action="close-srs-backdrop">
+        <div class="modal-sheet" role="dialog" aria-modal="true">
+          <div class="modal-sheet-body">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px">
+              <div>
+                <h3 style="margin:0;font-size:17.5px;font-weight:900">🧠 艾宾浩斯同类新题检验</h3>
+                <div style="font-size:12px;color:var(--text-muted);font-weight:700">
+                  第 ${sm.currentIdx + 1} / ${sm.queueIds.length} 题 · 错误类型：${escapeHtml(mk.type)}
+                </div>
+              </div>
+              <button class="chat-back-btn" data-action="close-srs-modal">✕</button>
+            </div>
+
+            <div style="background:var(--rose-soft);border:1.5px solid var(--rose-border);border-radius:13px;padding:10px 12px;margin-bottom:12px;font-size:12.5px">
+              <div style="font-weight:800;color:#be123c;margin-bottom:3px">回顾你曾踩过的坑：</div>
+              <span class="corr-wrong">${escapeHtml(mk.original)}</span>
+              <span class="corr-arrow">→</span>
+              <span class="corr-right">${escapeHtml(mk.corrected)}</span>
+            </div>
+
+            ${
+              sm.loading || !dr
+                ? `<div style="text-align:center;padding:24px;color:var(--text-muted);font-weight:700">正在为你抽取同类新题...</div>`
+                : `
+                  <div class="upgrade-prompt-box" style="margin-bottom:12px">
+                    <div class="upgrade-prompt-label">全新情境检验（不要背原句，试着自己造句）：</div>
+                    <div style="font-size:14.8px;font-weight:800;color:var(--text-main);margin-top:4px">${escapeHtml(dr.promptZh)}</div>
+                    <div style="font-size:12px;color:#0f766e;margin-top:6px">💡 避坑提醒：${escapeHtml(dr.trapHint)}</div>
+                  </div>
+
+                  <div class="form-group" style="margin-bottom:10px">
+                    <label class="form-label" for="srs-drill-input">写出你的英文句子：</label>
+                    <textarea id="srs-drill-input" class="form-input" rows="2" placeholder="Write a complete English sentence...">${escapeHtml(sm.userInput)}</textarea>
+                  </div>
+
+                  ${
+                    res
+                      ? `<div style="padding:11px 13px;border-radius:13px;margin-bottom:10px;border:1.5px solid ${
+                          res.passed ? '#86efac' : '#fecdd3'
+                        };background:${res.passed ? '#ecfdf5' : '#fff1f2'}">
+                          <div style="font-weight:900;font-size:13.5px;color:${res.passed ? '#065f46' : '#be123c'};margin-bottom:4px">
+                            ${res.passed ? '✅ 检验通过！间隔已按艾宾浩斯自动推进' : '❌ 还没完全避开老坑，再来一次'}
+                          </div>
+                          <div style="font-size:12.8px;color:var(--text-main)">${escapeHtml(res.feedback)}</div>
+                          <div style="font-size:12.5px;color:#1e3a8a;margin-top:6px;font-weight:700">
+                            参考范句：${escapeHtml(res.modelAnswer)}
+                            <button class="tiny-pill-btn" style="margin-left:6px" data-action="speak-text" data-tts-id="srs_model_tts" data-text="${escapeHtml(res.modelAnswer)}">🔊</button>
+                          </div>
+                        </div>`
+                      : ''
+                  }
+                `
+            }
+          </div>
+          <div class="modal-sheet-footer" style="display:flex;gap:8px">
+            ${
+              res && res.passed
+                ? `<button class="btn-3d btn-primary btn-block" data-action="srs-next-item">${hasNext ? '下一道复习题 →' : '🎉 完成本轮复习'}</button>`
+                : `<button class="btn-3d btn-primary btn-block" data-action="submit-srs-drill" ${sm.loading ? 'disabled' : ''}>${res ? '重新提交检验' : '✅ 提交检验'}</button>`
+            }
+            <button class="btn-3d btn-outline btn-sm" style="flex-shrink:0" data-action="srs-swap-drill">换一题</button>
+          </div>
+        </div>
       </div>
     `;
   }
@@ -2073,6 +2810,200 @@ function autoResizeTextarea(el) {
   el.style.height = `${Math.min(112, el.scrollHeight)}px`;
 }
 
+// ==================== v2.0 专项特训与艾宾浩斯复习控制函数 ====================
+
+async function handleSubmitUpgrade() {
+  const draftEl = document.getElementById('upgrade-draft-input');
+  const draft = String(draftEl ? draftEl.value : state.upgradeDraft).trim();
+  const zhEl = document.getElementById('upgrade-custom-zh');
+  const customZh = String(zhEl ? zhEl.value : state.upgradeCustomZh).trim();
+
+  if (!draft) {
+    showToast('先试着写出你自己的英文版本，再看三档升级收获最大哦 ✍️');
+    draftEl?.focus();
+    return;
+  }
+  state.upgradeDraft = draft;
+  state.upgradeCustomZh = customZh;
+
+  const items = getFilteredUpgradeItems();
+  const promptItem = state.upgradeMode === 'bank' && items.length ? items[state.upgradeIndex % items.length] : null;
+
+  state.upgradeLoading = true;
+  renderApp();
+  try {
+    const res = await generateExpressionUpgrade({
+      settings: getSettings(),
+      promptItem,
+      customZhIntent: customZh,
+      userDraft: draft
+    });
+    state.upgradeResult = res;
+    saveUpgradeRecord({
+      promptId: promptItem?.id || 'custom',
+      category: promptItem?.category || 'custom',
+      zhIntent: promptItem?.zhIntent || customZh || draft,
+      userDraft: draft,
+      draftTier: res.draftTier,
+      tiers: res.tiers,
+      diffPoints: res.diffPoints,
+      isDemo: res.isDemo
+    });
+    showToast(`✨ 已完成定级（${res.draftTier}）并计入本周目标`);
+  } finally {
+    state.upgradeLoading = false;
+    renderApp();
+  }
+}
+
+function handleCheckDictation() {
+  const pool = getDictationPool();
+  const item = pool.length ? pool[state.dictIndex % pool.length] : null;
+  if (!item) return;
+
+  const box = document.getElementById('dictation-input-box');
+  const input = String(box ? box.value : state.dictInput).trim();
+  if (!input) {
+    showToast('请先听音频并打字复述你听到的内容 🎧');
+    box?.focus();
+    return;
+  }
+  state.dictInput = input;
+  const diff = diffDictation(item.en, input);
+  state.dictResult = diff;
+
+  saveDictationRecord({
+    itemId: item.id,
+    category: item.category,
+    en: item.en,
+    userInput: input,
+    accuracy: diff.accuracy,
+    typoCount: diff.typoList.length,
+    missingCount: diff.missingList.length
+  });
+  showToast(
+    diff.accuracy >= 85
+      ? `🎉 听写准确率 ${diff.accuracy}%！耳朵和拼写都很棒！`
+      : `已完成逐词比对（准确率 ${diff.accuracy}%），看看高亮差异吧`
+  );
+  renderApp();
+}
+
+async function openSrsQueue(queueIds = []) {
+  const all = getMistakes();
+  const validIds = queueIds.filter((id) => all.some((m) => m.id === id));
+  if (!validIds.length) return;
+  const firstMistake = all.find((m) => m.id === validIds[0]);
+
+  state.srsModal = {
+    queueIds: validIds,
+    currentIdx: 0,
+    mistake: firstMistake,
+    drill: pickNewDrillForMistake(firstMistake, []),
+    userInput: '',
+    result: null,
+    loading: false,
+    usedDrillIds: [],
+    passedCount: 0
+  };
+  renderApp();
+
+  // 若配置了真实 AI Key，则尝试实时生成更贴合该错题的全新检验题
+  if (isLiveAiConfigured(getSettings())) {
+    state.srsModal.loading = true;
+    renderApp();
+    try {
+      const drill = await generateMistakeDrill({
+        settings: getSettings(),
+        mistake: firstMistake,
+        excludeIds: []
+      });
+      if (state.srsModal && state.srsModal.mistake.id === firstMistake.id) {
+        state.srsModal.drill = drill;
+      }
+    } finally {
+      if (state.srsModal) {
+        state.srsModal.loading = false;
+        renderApp();
+      }
+    }
+  }
+}
+
+async function handleSubmitSrsDrill() {
+  const sm = state.srsModal;
+  if (!sm || !sm.drill) return;
+  const inputEl = document.getElementById('srs-drill-input');
+  const ans = String(inputEl ? inputEl.value : sm.userInput).trim();
+  if (!ans) {
+    showToast('先写出你的英文造句再来检验吧 ✍️');
+    inputEl?.focus();
+    return;
+  }
+  sm.userInput = ans;
+  sm.loading = true;
+  renderApp();
+
+  try {
+    const evalRes = await evaluateMistakeDrill({
+      settings: getSettings(),
+      mistake: sm.mistake,
+      drill: sm.drill,
+      userAnswer: ans
+    });
+    sm.result = evalRes;
+    recordMistakeReviewResult(sm.mistake.id, {
+      passed: evalRes.passed,
+      userSentence: ans,
+      drillPrompt: sm.drill.promptZh
+    });
+    if (evalRes.passed) {
+      sm.passedCount += 1;
+      showToast('✅ 检验通过！该错题艾宾浩斯间隔已拉长');
+    }
+  } finally {
+    sm.loading = false;
+    renderApp();
+  }
+}
+
+function handleSwapSrsDrill() {
+  const sm = state.srsModal;
+  if (!sm) return;
+  const used = [...sm.usedDrillIds, sm.drill?.id].filter(Boolean);
+  sm.usedDrillIds = used;
+  sm.drill = pickNewDrillForMistake(sm.mistake, used);
+  sm.userInput = '';
+  sm.result = null;
+  renderApp();
+}
+
+function handleNextSrsItem() {
+  const sm = state.srsModal;
+  if (!sm) return;
+  const nextIdx = sm.currentIdx + 1;
+  if (nextIdx >= sm.queueIds.length) {
+    const cnt = sm.passedCount;
+    state.srsModal = null;
+    showToast(`🎉 本轮艾宾浩斯复习完成（通过 ${cnt} 题），继续保持！`);
+    renderApp();
+    return;
+  }
+  const nextMistake = getMistakes().find((m) => m.id === sm.queueIds[nextIdx]);
+  if (!nextMistake) {
+    state.srsModal = null;
+    renderApp();
+    return;
+  }
+  sm.currentIdx = nextIdx;
+  sm.mistake = nextMistake;
+  sm.drill = pickNewDrillForMistake(nextMistake, []);
+  sm.userInput = '';
+  sm.result = null;
+  sm.usedDrillIds = [];
+  renderApp();
+}
+
 // ==================== 全局事件委托绑定 ====================
 
 function bindGlobalEvents() {
@@ -2100,6 +3031,231 @@ function bindGlobalEvents() {
 
       case 'filter-cat': {
         state.categoryFilter = target.getAttribute('data-cat') || 'all';
+        renderApp();
+        break;
+      }
+
+      case 'open-studio-tab': {
+        state.studioTab = target.getAttribute('data-tab') || 'upgrade';
+        state.route = 'studio';
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        renderApp();
+        break;
+      }
+
+      case 'open-srs-quick': {
+        state.route = 'notebook';
+        state.notebookTab = 'mistakes';
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        renderApp();
+        const due = getDueMistakes();
+        if (due.length > 0) {
+          openSrsQueue(due.map((m) => m.id));
+        }
+        break;
+      }
+
+      case 'set-studio-tab': {
+        stopSpeaking();
+        state.studioTab = target.getAttribute('data-tab') || 'upgrade';
+        renderApp();
+        break;
+      }
+
+      case 'set-upgrade-cat': {
+        state.upgradeMode = 'bank';
+        state.upgradeCategory = target.getAttribute('data-cat') || 'all';
+        state.upgradeIndex = 0;
+        state.upgradeDraft = '';
+        state.upgradeResult = null;
+        renderApp();
+        break;
+      }
+
+      case 'toggle-upgrade-mode': {
+        state.upgradeMode = state.upgradeMode === 'custom' ? 'bank' : 'custom';
+        state.upgradeDraft = '';
+        state.upgradeResult = null;
+        renderApp();
+        break;
+      }
+
+      case 'append-upgrade-kw': {
+        const kw = target.getAttribute('data-word') || '';
+        const box = document.getElementById('upgrade-draft-input');
+        const cur = box ? box.value : state.upgradeDraft;
+        const spacer = cur && !/\s$/.test(cur) ? ' ' : '';
+        const nextVal = `${cur}${spacer}${kw}`;
+        state.upgradeDraft = nextVal;
+        if (box) {
+          box.value = nextVal;
+          box.focus();
+        }
+        break;
+      }
+
+      case 'submit-upgrade': {
+        handleSubmitUpgrade();
+        break;
+      }
+
+      case 'next-upgrade-item': {
+        const items = getFilteredUpgradeItems();
+        state.upgradeIndex = items.length ? (state.upgradeIndex + 1) % items.length : 0;
+        state.upgradeDraft = '';
+        state.upgradeResult = null;
+        renderApp();
+        break;
+      }
+
+      case 'set-dict-cat': {
+        stopSpeaking();
+        state.dictSource = 'bank';
+        state.dictCategory = target.getAttribute('data-cat') || 'all';
+        state.dictIndex = 0;
+        state.dictInput = '';
+        state.dictResult = null;
+        state.dictHintLevel = 0;
+        state.dictPeekOpen = false;
+        renderApp();
+        break;
+      }
+
+      case 'toggle-dict-source': {
+        stopSpeaking();
+        state.dictSource = state.dictSource === 'expressions' ? 'bank' : 'expressions';
+        state.dictIndex = 0;
+        state.dictInput = '';
+        state.dictResult = null;
+        state.dictHintLevel = 0;
+        state.dictPeekOpen = false;
+        renderApp();
+        break;
+      }
+
+      case 'play-dictation': {
+        const pool = getDictationPool();
+        const item = pool.length ? pool[state.dictIndex % pool.length] : null;
+        if (item) {
+          const res = toggleSpeakText(item.en, { id: `dic_play_${item.id}`, rate: state.dictRate });
+          if (!res.supported) showToast('当前浏览器不支持内置 TTS 朗读');
+        }
+        break;
+      }
+
+      case 'set-dict-rate': {
+        state.dictRate = Number(target.getAttribute('data-rate')) || 0.9;
+        showToast(`🎧 听写语速已切换为 ${state.dictRate}x`);
+        renderApp();
+        break;
+      }
+
+      case 'set-dict-hint': {
+        const lv = Number(target.getAttribute('data-level')) || 1;
+        state.dictHintLevel = state.dictHintLevel === lv ? 0 : lv;
+        renderApp();
+        break;
+      }
+
+      case 'peek-dictation': {
+        state.dictPeekOpen = true;
+        renderApp();
+        setTimeout(() => {
+          state.dictPeekOpen = false;
+          renderApp();
+        }, 3000);
+        break;
+      }
+
+      case 'check-dictation': {
+        handleCheckDictation();
+        break;
+      }
+
+      case 'next-dictation': {
+        stopSpeaking();
+        const pool = getDictationPool();
+        state.dictIndex = pool.length ? (state.dictIndex + 1) % pool.length : 0;
+        state.dictInput = '';
+        state.dictResult = null;
+        state.dictHintLevel = 0;
+        state.dictPeekOpen = false;
+        renderApp();
+        break;
+      }
+
+      case 'set-mistake-view': {
+        state.mistakeViewMode = target.getAttribute('data-mode') || 'cluster';
+        renderApp();
+        break;
+      }
+
+      case 'toggle-cluster': {
+        const tp = target.getAttribute('data-type');
+        if (tp) {
+          const curOpen = state.expandedClusters[tp] !== false;
+          state.expandedClusters[tp] = !curOpen;
+          renderApp();
+        }
+        break;
+      }
+
+      case 'seed-demo-mistakes': {
+        seedDemoMistakes();
+        showToast('🎭 已载入 4 条矿业/面试高频示例错题，点击开始复习吧！');
+        renderApp();
+        break;
+      }
+
+      case 'start-srs-queue': {
+        const due = getDueMistakes();
+        if (!due.length) {
+          showToast('今日待复习队列已全部完成 🎉');
+          return;
+        }
+        openSrsQueue(due.map((m) => m.id));
+        break;
+      }
+
+      case 'drill-single-mistake': {
+        const id = target.getAttribute('data-id');
+        if (id) openSrsQueue([id]);
+        break;
+      }
+
+      case 'close-srs-modal':
+      case 'close-srs-backdrop': {
+        if (action === 'close-srs-backdrop' && e.target !== target) return;
+        state.srsModal = null;
+        renderApp();
+        break;
+      }
+
+      case 'submit-srs-drill': {
+        handleSubmitSrsDrill();
+        break;
+      }
+
+      case 'srs-swap-drill': {
+        handleSwapSrsDrill();
+        break;
+      }
+
+      case 'srs-next-item': {
+        handleNextSrsItem();
+        break;
+      }
+
+      case 'set-expr-tier': {
+        state.exprTierFilter = target.getAttribute('data-tier') || 'all';
+        renderApp();
+        break;
+      }
+
+      case 'set-weekly-goal': {
+        const goal = Number(target.getAttribute('data-goal')) || 5;
+        saveSettings({ weeklyGoal: goal });
+        showToast(`🎯 每周学习目标已设为 ${goal} 次`);
         renderApp();
         break;
       }
@@ -2261,7 +3417,9 @@ function bindGlobalEvents() {
           phonetic: target.getAttribute('data-phonetic') || '',
           meaning: target.getAttribute('data-meaning') || '',
           example: target.getAttribute('data-example') || '',
-          scenarioTitle: target.getAttribute('data-scenario-title') || '对话精选'
+          scenarioTitle: target.getAttribute('data-scenario-title') || '对话精选',
+          tier: target.getAttribute('data-tier') || '',
+          sourceType: target.getAttribute('data-source-type') || 'chat'
         });
         showToast(res.saved ? '⭐ 已收藏到表达本' : '已取消收藏');
         renderApp();

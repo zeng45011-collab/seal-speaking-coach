@@ -1,4 +1,5 @@
-// 18个核心口语练习场景库：英文面试 (8个) + 出国生活 (10个)
+// 28个核心口语练习场景库：原18个经典场景 + 10个v2.0扩容场景（面试14 + 生活14）
+import { EXTRA_SCENARIOS } from './scenarios-extra.js';
 
 export const SCENARIO_CATEGORIES = [
   {
@@ -2492,6 +2493,27 @@ export const SCENARIOS = [
       }
     ]
   }
+];
+
+const BASE_SCENARIOS_NORMALIZED = [
+  ...SCENARIOS
+];
+
+// 补齐原 18 场景的默认专题归属，再合并 10 个扩容场景
+BASE_SCENARIOS_NORMALIZED.forEach((s) => {
+  if (!s.track) {
+    s.track = s.category === 'interview' ? 'general-interview' : 'life';
+  }
+});
+
+SCENARIOS.splice(0, SCENARIOS.length, ...BASE_SCENARIOS_NORMALIZED, ...EXTRA_SCENARIOS);
+
+export const SCENARIO_TRACKS = [
+  { id: 'all', label: '全部' },
+  { id: 'mining', label: '⛏️ 矿业工程' },
+  { id: 'star', label: '⭐ STAR/反问' },
+  { id: 'interview', label: '💼 英文面试' },
+  { id: 'life', label: '✈️ 出国生活' }
 ];
 
 export function getScenarioById(id) {

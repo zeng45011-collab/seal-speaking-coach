@@ -220,3 +220,215 @@ function escapeSvgText(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 }
+
+/**
+ * v2.0 四维能力雷达图 SVG（流利连贯 / 语法准确 / 词汇地道 / 跨文化互动）
+ */
+export function renderAbilityRadarSvg(averages, latest = null) {
+  const hasData =
+    averages &&
+    (averages.fluency > 0 || averages.accuracy > 0 || averages.vocabulary > 0 || averages.interaction > 0);
+
+  if (!hasData) {
+    return `
+    <div class="trend-empty">
+      ${renderSealMascot('empty', 56)}
+      <p>完成第 1 场对话复盘后，这里将点亮你的四维能力雷达图！</p>
+    </div>`;
+  }
+
+  const size = 260;
+  const cx = size / 2;
+  const cy = size / 2;
+  const maxR = 82;
+
+  const axes = [
+    { key: 'fluency', label: '流利连贯', angle: -Math.PI / 2, color: '#7c3aed' },
+    { key: 'accuracy', label: '语法准确', angle: 0, color: '#2563eb' },
+    { key: 'interaction', label: '跨文化互动', angle: Math.PI / 2, color: '#059669' },
+    { key: 'vocabulary', label: '词汇地道', angle: Math.PI, color: '#d97706' }
+  ];
+
+  const ptAt = (angle, val) => {
+    const ratio = Math.max(0.2, Math.min(1, (Number(val) || 0) / 100));
+    return {
+      x: cx + Math.cos(angle) * maxR * ratio,
+      y: cy + Math.sin(angle) * maxR * ratio
+    };
+  };
+
+  const rings = [40, 60, 80, 100].map((level) => {
+    const pts = axes
+      .map((ax) => {
+        const p = ptAt(ax.angle, level);
+        return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+      })
+      .join(' ');
+    return `<polygon points="${pts}" fill="${level === 100 ? '#f8fafc' : 'none'}" stroke="#cbd5e1" stroke-width="${
+      level === 100 ? 1.4 : 1
+    }" stroke-dasharray="${level === 100 ? '' : '3 3'}"/>`;
+  });
+
+  const spokes = axes.map((ax) => {
+    const end = ptAt(ax.angle, 100);
+    return `<line x1="${cx}" y1="${cy}" x2="${end.x.toFixed(1)}" y2="${end.y.toFixed(1)}" stroke="#cbd5e1" stroke-width="1"/>`;
+  });
+
+  const avgPts = axes.map((ax) => ptAt(ax.angle, averages[ax.key]));
+  const avgPoly = avgPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+
+  const latestPoly = latest
+    ? axes
+        .map((ax) => {
+          const p = ptAt(ax.angle, latest[ax.key]);
+          return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+        })
+        .join(' ')
+    : '';
+
+  const labels = axes.map((ax) => {
+    const offset = maxR + 28;
+    const lx = cx + Math.cos(ax.angle) * offset;
+    const ly = cy + Math.sin(ax.angle) * (ax.key === 'fluency' ? offset - 6 : ax.key === 'interaction' ? offset - 4 : offset);
+    const val = Math.round(averages[ax.key] || 0);
+    const anchor = ax.key === 'accuracy' ? 'start' : ax.key === 'vocabulary' ? 'end' : 'middle';
+    const xAdj = ax.key === 'accuracy' ? lx - 10 : ax.key === 'vocabulary' ? lx + 10 : lx;
+    return `
+      <text x="${xAdj.toFixed(1)}" y="${(ly - 2).toFixed(1)}" text-anchor="${anchor}" font-size="11.5" font-weight="800" fill="#334155">${ax.label}</text>
+      <text x="${xAdj.toFixed(1)}" y="${(ly + 13).toFixed(1)}" text-anchor="${anchor}" font-size="12.5" font-weight="900" fill="${ax.color}">${val}</text>`;
+  });
+
+  const dots = avgPts
+    .map(
+      (p, idx) =>
+        `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4.5" fill="#fff" stroke="${axes[idx].color}" stroke-width="2.5"/>`
+    )
+    .join('');
+
+  return `
+  <div class="radar-wrap">
+    <svg viewBox="-18 -6 ${size + 36} ${size + 12}" width="100%" height="100%" role="img" aria-label="四维能力雷达图">
+      <defs>
+        <linearGradient id="radarGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#12b886" stop-opacity="0.34"/>
+          <stop offset="100%" stop-color="#2563eb" stop-opacity="0.22"/>
+        </linearGradient>
+      </defs>
+      ${rings.join('')}
+      ${spokes.join('')}
+      <polygon points="${avgPoly}" fill="url(#radarGrad)" stroke="#0ca678" stroke-width="2.4" stroke-linejoin="round"/>
+      ${
+        latestPoly
+          ? `<polygon points="${latestPoly}" fill="none" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round"/>`
+          : ''
+      }
+      ${dots}
+      ${labels.join('')}
+    </svg>
+    <div class="radar-legend">
+      <span><i style="background:#0ca678"></i>历史均值</span>
+      ${latest ? `<span><i style="border:2px dashed #2563eb;background:transparent"></i>最近一场</span>` : ''}
+    </div>
+  </div>`;
+}
+
+/**
+ * v2.0 错误类型趋势堆叠柱状图 SVG
+ */
+export function renderErrorTrendSvg(errorTrend = []) {
+  if (!Array.isArray(errorTrend) || errorTrend.length === 0) {
+    return `
+    <div class="trend-empty" style="padding:18px 10px">
+      <p style="margin:0">完成对话复盘后，这里会按场次追踪你各类错误的变化趋势。</p>
+    </div>`;
+  }
+
+  const TYPE_COLORS = {
+    '中式英语': '#f43f5e',
+    '介词': '#f59e0b',
+    '时态': '#8b5cf6',
+    '语法': '#3b82f6',
+    '单复数': '#10b981',
+    '冠词': '#06b6d4',
+    '表达优化': '#64748b'
+  };
+
+  const width = 540;
+  const height = 185;
+  const padL = 32;
+  const padR = 16;
+  const padT = 18;
+  const padB = 34;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  const maxTotal = Math.max(3, ...errorTrend.map((e) => e.total || 0));
+  const usedTypes = new Set();
+  errorTrend.forEach((e) => Object.keys(e.counts || {}).forEach((t) => usedTypes.add(t)));
+  const activeTypes = Array.from(usedTypes);
+
+  const slotW = plotW / errorTrend.length;
+  const barW = Math.min(34, Math.max(16, slotW * 0.52));
+
+  const gridLines = [0, Math.ceil(maxTotal / 2), maxTotal]
+    .filter((v, idx, arr) => arr.indexOf(v) === idx)
+    .map((tick) => {
+      const y = padT + plotH - (tick / maxTotal) * plotH;
+      return `
+        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${width - padR}" y2="${y.toFixed(1)}" stroke="#e2e8f0" stroke-dasharray="3 3" stroke-width="1"/>
+        <text x="${padL - 7}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="#64748b">${tick}</text>`;
+    })
+    .join('');
+
+  const bars = errorTrend
+    .map((entry, idx) => {
+      const cx = padL + slotW * idx + slotW / 2;
+      const x = cx - barW / 2;
+      let yCursor = padT + plotH;
+      const segments = [];
+
+      Object.entries(entry.counts || {}).forEach(([t, cnt]) => {
+        if (!cnt) return;
+        const h = Math.max(4, (cnt / maxTotal) * plotH);
+        yCursor -= h;
+        const fill = TYPE_COLORS[t] || '#64748b';
+        segments.push(
+          `<rect x="${x.toFixed(1)}" y="${yCursor.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(
+            1
+          )}" rx="3" fill="${fill}" opacity="0.92"/>`
+        );
+      });
+
+      const totalY = Math.max(padT - 2, yCursor - 5);
+      return `
+        <g>
+          ${segments.join('')}
+          ${
+            entry.total === 0
+              ? `<circle cx="${cx.toFixed(1)}" cy="${(padT + plotH - 4).toFixed(1)}" r="4" fill="#10b981"/>
+                 <text x="${cx.toFixed(1)}" y="${(padT + plotH - 12).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="800" fill="#059669">0</text>`
+              : `<text x="${cx.toFixed(1)}" y="${totalY.toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="800" fill="#334155">${entry.total}</text>`
+          }
+          <text x="${cx.toFixed(1)}" y="${height - 11}" text-anchor="middle" font-size="10.5" fill="#64748b">${escapeSvgText(entry.label)}</text>
+        </g>`;
+    })
+    .join('');
+
+  const legend = activeTypes.length
+    ? `<div class="err-trend-legend">${activeTypes
+        .map(
+          (t) =>
+            `<span><i style="background:${TYPE_COLORS[t] || '#64748b'}"></i>${escapeSvgText(t)}</span>`
+        )
+        .join('')}</div>`
+    : `<div class="err-trend-legend"><span style="color:#059669;font-weight:800">✨ 近期所有场次均保持零错误！</span></div>`;
+
+  return `
+  <div class="trend-svg-container" style="height:auto">
+    <svg viewBox="0 0 ${width} ${height}" width="100%" height="${height}" role="img" aria-label="错误类型变化趋势图">
+      ${gridLines}
+      ${bars}
+    </svg>
+    ${legend}
+  </div>`;
+}

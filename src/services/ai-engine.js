@@ -3,6 +3,11 @@
 
 import { SCENARIOS } from '../data/scenarios.js';
 import {
+  evaluateExpressionUpgradeLocally,
+  pickNewDrillForMistake,
+  evaluateMistakeDrillLocally
+} from '../data/training-bank.js';
+import {
   analyzeUserAnswerLocally,
   buildLocalSessionReview,
   generateDemoTurnResponse,
@@ -924,4 +929,168 @@ function clampScore(val, fallback = 80) {
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(40, Math.min(100, Math.round(num)));
+}
+
+// ==================== v2.0 新增：表达升级三档改写 & 错题同类新题生成/检验 ====================
+
+export async function generateExpressionUpgrade({ settings, promptItem, customZhIntent, userDraft }) {
+  const localResult = evaluateExpressionUpgradeLocally(promptItem, userDraft);
+  if (!isLiveAiConfigured(settings)) {
+    return localResult;
+  }
+
+  const intentText = promptItem?.zhIntent || customZhIntent || '表达一个清晰的职场或生活观点';
+  const sceneText = promptItem?.scene || '海外工作面试 / 日常生活沟通';
+  const systemPrompt = `你是一位资深中英双语口语升级教练。学生（中国大三采矿工程背景，四级560/六级440）想表达一句中文意思，并先写了自己的英文草稿。
+请你给出：
+1. draftTier：客观评定用户草稿当前处于 "能懂版" | "自然版" | "地道版" 哪一档；
+2. draftComment：中文温暖具体地点评他的草稿亮点与可改进之处（40~80字）；
+3. corrections：若用户草稿有真实语法/搭配错误则列出（无错返回 []）；
+4. tiers：针对该中文意图提供三档进阶说法：
+   - basic（能懂版）：语法正确、简单直接；
+   - natural（自然版）：符合海外日常/职场常用固定搭配；
+   - native（地道版）：母语高分表达（精准动词/礼貌语气/行业质感）；
+5. diffPoints：2~3 条简洁中文解析，讲清楚 Lv.1 → Lv.2 → Lv.3 到底差别在哪里。
+
+严格输出 JSON：
+{
+  "draftTier": "能懂版",
+  "draftComment": "中文点评",
+  "corrections": [{ "type": "介词", "original": "xxx", "corrected": "yyy", "reason": "说明" }],
+  "tiers": {
+    "basic": { "en": "...", "label": "能懂版", "note": "中文短评" },
+    "natural": { "en": "...", "label": "自然版", "note": "中文短评" },
+    "native": { "en": "...", "label": "地道版", "note": "中文短评" }
+  },
+  "diffPoints": ["差别拆解1", "差别拆解2"]
+}`;
+
+  try {
+    const rawText = await callLlmJson({
+      settings,
+      systemPrompt,
+      userPrompt: `场景：${sceneText}\n想表达的中文意思：${intentText}\n学生自己的英文草稿：${userDraft}`,
+      temperature: 0.5,
+      timeoutMs: 30000
+    });
+    const parsed = parseRobustJson(rawText);
+    if (parsed?.tiers?.basic?.en && parsed?.tiers?.natural?.en && parsed?.tiers?.native?.en) {
+      return {
+        draftTier: ['能懂版', '自然版', '地道版'].includes(parsed.draftTier)
+          ? parsed.draftTier
+          : localResult.draftTier,
+        draftComment: String(parsed.draftComment || localResult.draftComment).trim(),
+        corrections: Array.isArray(parsed.corrections) ? parsed.corrections : localResult.corrections,
+        tiers: {
+          basic: {
+            en: String(parsed.tiers.basic.en).trim(),
+            label: '能懂版',
+            note: String(parsed.tiers.basic.note || '').trim()
+          },
+          natural: {
+            en: String(parsed.tiers.natural.en).trim(),
+            label: '自然版',
+            note: String(parsed.tiers.natural.note || '').trim()
+          },
+          native: {
+            en: String(parsed.tiers.native.en).trim(),
+            label: '地道版',
+            note: String(parsed.tiers.native.note || '').trim()
+          }
+        },
+        diffPoints:
+          Array.isArray(parsed.diffPoints) && parsed.diffPoints.length
+            ? parsed.diffPoints.map((d) => String(d).trim())
+            : localResult.diffPoints,
+        isDemo: false
+      };
+    }
+    return localResult;
+  } catch {
+    return localResult;
+  }
+}
+
+export async function generateMistakeDrill({ settings, mistake, excludeIds = [] }) {
+  const localDrill = pickNewDrillForMistake(mistake, excludeIds);
+  if (!isLiveAiConfigured(settings)) {
+    return { ...localDrill, isDemo: true };
+  }
+
+  const systemPrompt = `你是一位英语错题检验出题官。学生在练习中犯过一个典型错误，现在进入艾宾浩斯间隔复习。
+请你出 1 道【同类语法/搭配规则但完全不同情境的新翻译造句题】，贴合海外矿业/工程面试或出国生活场景，检验他是否真的改掉了这个毛病。绝不要直接照抄原错句！
+
+严格输出 JSON：
+{
+  "promptZh": "用英文表达：「……」（可附简短避坑提醒）",
+  "trapHint": "一句话点出这类题的核心易错点",
+  "modelAnswer": "最地道标准的英文参考句",
+  "explanation": "中文原理解析"
+}`;
+
+  try {
+    const rawText = await callLlmJson({
+      settings,
+      systemPrompt,
+      userPrompt: `错题类型：${mistake.type}\n学生曾犯的错误：${mistake.original} → ${mistake.corrected}\n原因：${mistake.reason}`,
+      temperature: 0.6,
+      timeoutMs: 22000
+    });
+    const parsed = parseRobustJson(rawText);
+    if (parsed?.promptZh && parsed?.modelAnswer) {
+      return {
+        id: `ai_dr_${Date.now()}`,
+        type: mistake.type,
+        promptZh: String(parsed.promptZh).trim(),
+        trapHint: String(parsed.trapHint || mistake.reason).trim(),
+        modelAnswer: String(parsed.modelAnswer).trim(),
+        explanation: String(parsed.explanation || mistake.reason).trim(),
+        isDemo: false
+      };
+    }
+    return { ...localDrill, isDemo: true };
+  } catch {
+    return { ...localDrill, isDemo: true };
+  }
+}
+
+export async function evaluateMistakeDrill({ settings, mistake, drill, userAnswer }) {
+  const localEval = evaluateMistakeDrillLocally(drill, mistake, userAnswer);
+  if (!isLiveAiConfigured(settings)) {
+    return localEval;
+  }
+
+  const systemPrompt = `你是一位严格的英语错题验收教练。判断学生为「同类新题」写出的英文句子是否：
+1) 正确表达了中文题目意思；
+2) 真正避开了他曾经犯过的「${mistake.type}」错误（原错例：${mistake.original} → ${mistake.corrected}）；
+3) 没有明显重大语法错误。
+
+严格输出 JSON：
+{
+  "passed": true,
+  "feedback": "温暖具体的中文判定反馈（35~70字）",
+  "modelAnswer": "最地道的参考范句"
+}`;
+
+  try {
+    const rawText = await callLlmJson({
+      settings,
+      systemPrompt,
+      userPrompt: `题目：${drill.promptZh}\n学生答案：${userAnswer}\n参考范句：${drill.modelAnswer}`,
+      temperature: 0.3,
+      timeoutMs: 20000
+    });
+    const parsed = parseRobustJson(rawText);
+    if (parsed && typeof parsed.passed === 'boolean') {
+      return {
+        passed: parsed.passed,
+        feedback: String(parsed.feedback || localEval.feedback).trim(),
+        modelAnswer: String(parsed.modelAnswer || drill.modelAnswer).trim(),
+        isDemo: false
+      };
+    }
+    return localEval;
+  } catch {
+    return localEval;
+  }
 }

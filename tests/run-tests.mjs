@@ -1,6 +1,17 @@
-// 阶段一~三 自动化自测脚本：验证18个场景完整性、词典变形查询、本地纠错准确度、AI JSON容错与存储闭环
+// v2.0 自动化自测脚本：验证28个场景完整性、矿业词典纠错、艾宾浩斯错题SRS、表达升级、听力跟读比对、学习数据与SW一致性
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SCENARIOS, SCENARIO_CATEGORIES, getScenarioById } from '../src/data/scenarios.js';
+import {
+  EXPRESSION_UPGRADE_BANK,
+  DICTATION_BANK,
+  evaluateExpressionUpgradeLocally,
+  diffDictation,
+  pickNewDrillForMistake,
+  evaluateMistakeDrillLocally
+} from '../src/data/training-bank.js';
 import { lookupLocalWord, normalizeWord } from '../src/data/dictionary.js';
 import {
   analyzeUserAnswerLocally,
@@ -20,15 +31,23 @@ import {
   saveSettings,
   addMistakesFromTurn,
   getMistakes,
+  getDueMistakes,
+  getMistakeClusters,
+  recordMistakeReviewResult,
+  seedDemoMistakes,
   toggleMistakeMastered,
   toggleSaveExpression,
   isExpressionSaved,
+  saveUpgradeRecord,
+  saveDictationRecord,
   saveCompletedSession,
   getSessions,
   getLearningStats,
   exportAllData,
   clearPracticeRecords
 } from '../src/services/storage.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 let passed = 0;
 function test(name, fn) {
@@ -45,12 +64,23 @@ function test(name, fn) {
 
 console.log('\n=== 阶段一：场景库与词典完整性自测 ===');
 
-test('包含两大分类且共覆盖 BRIEF 要求的全部 18 个场景（面试8 + 生活10）', () => {
+test('包含两大分类且共覆盖 28 个场景（原18场景完整保留 + 10扩容场景）', () => {
   assert.equal(SCENARIO_CATEGORIES.length, 2);
   const interviews = SCENARIOS.filter((s) => s.category === 'interview');
   const life = SCENARIOS.filter((s) => s.category === 'life');
-  assert.equal(interviews.length, 8, '英文面试应有8个场景');
-  assert.equal(life.length, 10, '出国生活应有10个场景');
+  assert.equal(interviews.length, 14, '英文面试应有14个场景（原8 + 矿业4 + STAR/反问2）');
+  assert.equal(life.length, 14, '出国生活应有14个场景（原10 + 扩容4）');
+  assert.equal(SCENARIOS.filter((s) => s.track === 'mining').length, 4, '应有4个矿业工程专题场景');
+
+  const requiredOriginalIds = [
+    'interview-intro', 'interview-why-abroad', 'interview-project', 'interview-strengths',
+    'interview-career', 'interview-salary', 'interview-reverse-q', 'interview-visa',
+    'life-customs', 'life-renting', 'life-bank', 'life-grocery', 'life-restaurant',
+    'life-doctor', 'life-smalltalk', 'life-landlord', 'life-appointment', 'life-directions'
+  ];
+  for (const oid of requiredOriginalIds) {
+    assert.ok(getScenarioById(oid), `原场景缺失: ${oid}`);
+  }
 
   for (const s of SCENARIOS) {
     assert.ok(s.id && s.title && s.titleEn, `场景缺少标题: ${s.id}`);
@@ -288,6 +318,152 @@ test('本地存储层：五种预置隔离保存自动带出地址模型、错�
   assert.equal(exported.sessions.length, 1);
 
   clearPracticeRecords({ keepApiKey: false });
+});
+
+console.log('\n=== v2.0 升级专项自测：矿业规则 / 艾宾浩斯 SRS / 表达升级 / 听力跟读 / SW 缓存 ===');
+
+test('矿业/工程/生活扩容词典与高频错误规则精准生效', () => {
+  assert.ok(lookupLocalWord('ventilation')?.zh.includes('通风'));
+  assert.ok(lookupLocalWord('itemized')?.zh.includes('明细'));
+  assert.ok(lookupLocalWord('warranty')?.zh.includes('质保'));
+
+  const res = analyzeUserAnswerLocally(
+    'I study mine engineering and I was responsible of checking my safety hat before applying a visa.',
+    getScenarioById('interview-mining-safety'),
+    0
+  );
+  const originals = res.corrections.map((c) => c.original.toLowerCase());
+  assert.ok(originals.some((o) => o.includes('mine engineering')), '应检出 mine engineering');
+  assert.ok(originals.some((o) => o.includes('responsible of')), '应检出 responsible of');
+  assert.ok(originals.some((o) => o.includes('safety hat')), '应检出 safety hat');
+  assert.ok(originals.some((o) => o.includes('applying a visa')), '应检出 applying a visa');
+});
+
+test('错题聚类、艾宾浩斯 1→3→7 天→已掌握状态机与同类新题检验闭环', () => {
+  clearPracticeRecords({ keepApiKey: false });
+  seedDemoMistakes();
+  assert.equal(getMistakes().length, 4);
+  assert.equal(getDueMistakes().length, 4);
+  assert.ok(getMistakeClusters().length >= 3);
+
+  const mk = getMistakes().find((m) => m.type === '介词');
+  const drill = pickNewDrillForMistake(mk, []);
+  assert.ok(drill && drill.promptZh && drill.modelAnswer);
+
+  // 未通过留在当前阶段
+  const failEval = evaluateMistakeDrillLocally(drill, mk, 'I was responsible of drilling logs.');
+  assert.equal(failEval.passed, false);
+  const afterFail = recordMistakeReviewResult(mk.id, { passed: false });
+  assert.equal(afterFail.reviewStage, 0);
+
+  // 连续通过 3 次：0→1(+1天)→2(+3天)→3(+7天并掌握)
+  const passEval = evaluateMistakeDrillLocally(drill, mk, 'During my internship, I was responsible for organizing drilling logs.');
+  assert.equal(passEval.passed, true);
+
+  const t0 = new Date('2026-12-31T10:00:00Z');
+  const s1 = recordMistakeReviewResult(mk.id, { passed: true }, t0);
+  assert.equal(s1.reviewStage, 1);
+  assert.equal(s1.mastered, false);
+
+  const s2 = recordMistakeReviewResult(mk.id, { passed: true }, t0);
+  assert.equal(s2.reviewStage, 2);
+
+  const s3 = recordMistakeReviewResult(mk.id, { passed: true }, t0);
+  assert.equal(s3.reviewStage, 3);
+  assert.equal(s3.mastered, true);
+
+  clearPracticeRecords({ keepApiKey: false });
+});
+
+test('表达升级训练题库与本地三档评估正常输出', () => {
+  assert.ok(EXPRESSION_UPGRADE_BANK.length >= 18);
+  const item = EXPRESSION_UPGRADE_BANK[0];
+  const evalBasic = evaluateExpressionUpgradeLocally(item, 'I am a student of mining engineering.');
+  assert.equal(evalBasic.draftTier, '能懂版');
+  assert.ok(evalBasic.tiers.native.en && evalBasic.diffPoints.length >= 2);
+
+  const evalNative = evaluateExpressionUpgradeLocally(
+    EXPRESSION_UPGRADE_BANK[2],
+    'Schedule pressure never overrides safety, so I would exercise Stop Work Authority.'
+  );
+  assert.equal(evalNative.draftTier, '地道版');
+});
+
+test('听力跟读（文字版）LCS 逐词比对支持精确匹配、拼写偏差与漏词多词检测', () => {
+  assert.ok(DICTATION_BANK.length >= 24);
+  const perfect = diffDictation('Safety always comes first!', 'safety always comes first');
+  assert.equal(perfect.accuracy, 100);
+  assert.equal(perfect.typoList.length, 0);
+  assert.equal(perfect.missingList.length, 0);
+
+  const mixed = diffDictation(
+    'Please double check your gas detector',
+    'please double check gas detecor extra'
+  );
+  assert.ok(mixed.typoList.some((t) => t.expected === 'detector'), 'detecor 应判为拼写偏差 typo');
+  assert.ok(mixed.missingList.includes('your'), 'your 应判为漏听 missing');
+  assert.ok(mixed.extraList.includes('extra'), 'extra 应判为多词 extra');
+  assert.ok(mixed.accuracy > 50 && mixed.accuracy < 95);
+});
+
+test('学习数据统计覆盖周目标、7日打卡、四维雷达均值与错误趋势聚合', () => {
+  clearPracticeRecords({ keepApiKey: false });
+  saveSettings({ weeklyGoal: 4 });
+  saveUpgradeRecord({ zhIntent: '测试', userDraft: 'test sentence', draftTier: '能懂版' });
+  saveDictationRecord({ itemId: 'dic-m1', en: 'Test one', userInput: 'Test one', accuracy: 92 });
+  const sc = getScenarioById('interview-mining-major');
+  saveCompletedSession({
+    scenario: sc,
+    difficulty: 'normal',
+    messages: [{ id: '1', role: 'user', content: 'I study mining engineering.' }],
+    review: {
+      overallScore: 84,
+      dimensions: { fluency: 80, accuracy: 86, vocabulary: 82, interaction: 88 },
+      errorBreakdown: [{ type: '介词', count: 1 }]
+    },
+    isDemo: true
+  });
+
+  const stats = getLearningStats();
+  assert.equal(stats.weeklyGoal, 4);
+  assert.equal(stats.weeklyCompleted, 3);
+  assert.equal(stats.weeklyProgressPct, 75);
+  assert.equal(stats.last7Days.length, 7);
+  assert.equal(stats.radarAverages.accuracy, 86);
+  assert.equal(stats.errorTrend.length, 1);
+  assert.equal(stats.upgradeCount, 1);
+  assert.equal(stats.dictationCount, 1);
+  assert.equal(stats.avgDictationAccuracy, 92);
+
+  clearPracticeRecords({ keepApiKey: false });
+});
+
+test('sw.js 预缓存清单完整覆盖所有 src/ 下的 JS/CSS 文件且全部真实存在', () => {
+  const swPath = path.join(__dirname, '..', 'sw.js');
+  const swContent = fs.readFileSync(swPath, 'utf8');
+  const matches = Array.from(swContent.matchAll(/'(\.\/[^']+)'/g)).map((m) => m[1]);
+  assert.ok(swContent.includes('sealspeak-pwa-v2.0.0'));
+
+  for (const rel of matches) {
+    if (rel === './') continue;
+    const diskPath = path.join(__dirname, '..', rel.replace(/^\.\//, ''));
+    assert.ok(fs.existsSync(diskPath), `sw.js 预缓存路径不存在: ${rel}`);
+  }
+
+  const walk = (dir) => {
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walk(full));
+      else if (/\.(js|css)$/.test(ent.name)) out.push(full);
+    }
+    return out;
+  };
+  const projectRoot = path.join(__dirname, '..');
+  for (const f of walk(path.join(projectRoot, 'src'))) {
+    const rel = './' + path.relative(projectRoot, f).replace(/\\/g, '/');
+    assert.ok(matches.includes(rel), `src 资源未加入 sw.js 预缓存: ${rel}`);
+  }
 });
 
 console.log(`\n🎉 共通过 ${passed} 项核心逻辑自测！\n`);

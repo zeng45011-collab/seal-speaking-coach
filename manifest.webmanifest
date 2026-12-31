@@ -1,7 +1,7 @@
 {
-  "name": "海豹口语陪练 (SealSpeak)",
+  "name": "海豹口语陪练 v2.0 (SealSpeak)",
   "short_name": "海豹口语",
-  "description": "面向海外求职英文面试与出国日常生活的文字对话模拟口语陪练 PWA，支持每答精准纠错与结束深度复盘。",
+  "description": "面向海外求职（含矿业工程/STAR面试）与出国生活的文字口语陪练 PWA：28场景对话、艾宾浩斯错题复习、表达三档升级与听力打字跟读。",
   "lang": "zh-CN",
   "start_url": "./",
   "scope": "./",
@@ -10,6 +10,32 @@
   "background_color": "#f3f7fa",
   "theme_color": "#12b886",
   "categories": ["education", "productivity"],
+  "shortcuts": [
+    {
+      "name": "矿业英文面试",
+      "short_name": "矿业面试",
+      "description": "练习采矿工程、现场实习与井下安全英文面试",
+      "url": "./"
+    },
+    {
+      "name": "表达三档升级",
+      "short_name": "表达升级",
+      "description": "能懂 → 自然 → 地道三档训练与表达库",
+      "url": "./"
+    },
+    {
+      "name": "听力打字跟读",
+      "short_name": "听力跟读",
+      "description": "TTS 播音 + 逐词比对纠错",
+      "url": "./"
+    },
+    {
+      "name": "错题智能复习",
+      "short_name": "错题复习",
+      "description": "艾宾浩斯 1/3/7 天间隔复习队列",
+      "url": "./"
+    }
+  ],
   "icons": [
     {
       "src": "./icons/icon-192.png",

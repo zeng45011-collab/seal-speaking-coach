@@ -7,8 +7,12 @@ const KEYS = {
   MISTAKES: 'sealspeak_v1_mistakes',
   EXPRESSIONS: 'sealspeak_v1_expressions',
   CUSTOM_SCENARIOS: 'sealspeak_v1_custom_scenarios',
-  META: 'sealspeak_v1_meta'
+  META: 'sealspeak_v1_meta',
+  UPGRADES: 'sealspeak_v2_upgrades',
+  DICTATIONS: 'sealspeak_v2_dictations'
 };
+
+export const SRS_INTERVALS = [1, 3, 7]; // 艾宾浩斯间隔天数：1天 → 3天 → 7天 → 掌握
 
 // 兼容 Node.js 单元测试环境与浏览器 localStorage
 const memoryFallback = new Map();
@@ -92,7 +96,8 @@ export const DEFAULT_SETTINGS = {
   ttsRate: 0.95,
   autoTts: false,
   showTranslation: false,
-  defaultDifficulty: 'normal'
+  defaultDifficulty: 'normal',
+  weeklyGoal: 5 // 每周目标完成练习次数（对话/升级/听写/错题复习）
 };
 
 export function getSettings() {
@@ -184,10 +189,32 @@ export function saveSettings(partial) {
   return getSettings();
 }
 
-// ==================== 错题本（自动收集 + 去重累计频次 + 掌握标记） ====================
+// ==================== 错题本（自动收集 + 去重 + 聚类 + 艾宾浩斯 1/3/7 天间隔复习） ====================
+
+function normalizeMistake(m) {
+  if (!m) return m;
+  const fallbackIso = m.createdAt || new Date().toISOString();
+  const stage =
+    typeof m.reviewStage === 'number'
+      ? Math.max(0, Math.min(3, m.reviewStage))
+      : m.mastered
+      ? 3
+      : 0;
+  return {
+    ...m,
+    type: m.type || '表达优化',
+    hitCount: m.hitCount || 1,
+    mastered: stage >= 3 || Boolean(m.mastered),
+    reviewStage: stage,
+    nextReviewAt: m.nextReviewAt || fallbackIso,
+    lastReviewedAt: m.lastReviewedAt || null,
+    reviewHistory: Array.isArray(m.reviewHistory) ? m.reviewHistory : []
+  };
+}
 
 export function getMistakes() {
-  return readJson(KEYS.MISTAKES, []);
+  const raw = readJson(KEYS.MISTAKES, []);
+  return Array.isArray(raw) ? raw.map(normalizeMistake) : [];
 }
 
 export function addMistakesFromTurn(corrections = [], meta = {}) {
@@ -212,7 +239,9 @@ export function addMistakesFromTurn(corrections = [], meta = {}) {
       if (meta.onlyInsertNew) return;
       existing.hitCount = (existing.hitCount || 1) + 1;
       existing.updatedAt = now;
-      existing.mastered = false; // 再次犯错则自动恢复为待复习
+      existing.mastered = false; // 再次犯错则自动恢复为待复习并重置到今日队列
+      existing.reviewStage = 0;
+      existing.nextReviewAt = now;
       if (meta.fullSentence) existing.fullSentence = meta.fullSentence;
     } else {
       list.unshift({
@@ -226,6 +255,10 @@ export function addMistakesFromTurn(corrections = [], meta = {}) {
         scenarioTitle: meta.scenarioTitle || '对话练习',
         hitCount: 1,
         mastered: false,
+        reviewStage: 0,
+        nextReviewAt: now, // 新增错题立刻进入今日艾宾浩斯待复习队列
+        lastReviewedAt: null,
+        reviewHistory: [],
         createdAt: now,
         updatedAt: now
       });
@@ -236,11 +269,123 @@ export function addMistakesFromTurn(corrections = [], meta = {}) {
   return list;
 }
 
+export function getDueMistakes(now = new Date()) {
+  const nowMs = now.getTime();
+  return getMistakes()
+    .filter((m) => !m.mastered && new Date(m.nextReviewAt).getTime() <= nowMs)
+    .sort((a, b) => (b.hitCount || 1) - (a.hitCount || 1));
+}
+
+export function getMistakeClusters() {
+  const list = getMistakes();
+  const map = new Map();
+  list.forEach((m) => {
+    const type = m.type || '表达优化';
+    if (!map.has(type)) {
+      map.set(type, {
+        type,
+        items: [],
+        totalHits: 0,
+        pendingCount: 0,
+        dueCount: 0
+      });
+    }
+    const bucket = map.get(type);
+    bucket.items.push(m);
+    bucket.totalHits += m.hitCount || 1;
+    if (!m.mastered) {
+      bucket.pendingCount += 1;
+      if (new Date(m.nextReviewAt).getTime() <= Date.now()) {
+        bucket.dueCount += 1;
+      }
+    }
+  });
+  return Array.from(map.values()).sort((a, b) => b.totalHits - a.totalHits);
+}
+
+/**
+ * 记录一次错题“同类新题检验”结果，按艾宾浩斯 1 → 3 → 7 天推进复习间隔
+ */
+export function recordMistakeReviewResult(id, { passed, userSentence = '', drillPrompt = '' } = {}, now = new Date()) {
+  const list = getMistakes();
+  const target = list.find((m) => m.id === id);
+  if (!target) return null;
+
+  const nowIso = now.toISOString();
+  target.lastReviewedAt = nowIso;
+  target.updatedAt = nowIso;
+  target.reviewHistory = [
+    ...(target.reviewHistory || []),
+    { at: nowIso, passed: Boolean(passed), userSentence, drillPrompt }
+  ].slice(-10);
+
+  if (passed) {
+    const prevStage = target.reviewStage || 0;
+    const daysToAdd = SRS_INTERVALS[Math.min(prevStage, SRS_INTERVALS.length - 1)];
+    const nextDate = new Date(now);
+    nextDate.setDate(nextDate.getDate() + daysToAdd);
+
+    if (prevStage >= 2) {
+      target.reviewStage = 3;
+      target.mastered = true;
+      target.nextReviewAt = nextDate.toISOString();
+    } else {
+      target.reviewStage = prevStage + 1;
+      target.mastered = false;
+      target.nextReviewAt = nextDate.toISOString();
+    }
+  } else {
+    target.reviewStage = 0;
+    target.mastered = false;
+    target.nextReviewAt = nowIso; // 未通过则留在今日队列继续巩固
+  }
+
+  writeJson(KEYS.MISTAKES, list);
+  recordDailyActivity('srs', now);
+  return target;
+}
+
+export function seedDemoMistakes() {
+  const samples = [
+    {
+      type: '中式英语',
+      original: 'mine engineering',
+      corrected: 'mining engineering',
+      reason: '“采矿工程”固定专业名是 mining engineering，不能直译为 mine engineering。'
+    },
+    {
+      type: '介词',
+      original: 'responsible of',
+      corrected: 'responsible for',
+      reason: '表达“负责某事”固定搭配是 be responsible for + 名词/V-ing，不是 of。'
+    },
+    {
+      type: '时态',
+      original: 'look forward to hear',
+      corrected: 'look forward to hearing',
+      reason: 'look forward to 中的 to 是介词，后面必须接动名词（V-ing）。'
+    },
+    {
+      type: '单复数',
+      original: 'some advices',
+      corrected: 'some advice',
+      reason: 'advice 是不可数名词，不能在词尾加复数 -s。'
+    }
+  ];
+  return addMistakesFromTurn(samples, {
+    scenarioId: 'interview-mining-major',
+    scenarioTitle: '矿业与工程专业介绍（示例）',
+    onlyInsertNew: true
+  });
+}
+
 export function toggleMistakeMastered(id) {
   const list = getMistakes();
   const target = list.find((m) => m.id === id);
   if (target) {
     target.mastered = !target.mastered;
+    target.reviewStage = target.mastered ? 3 : 0;
+    target.nextReviewAt = new Date().toISOString();
     writeJson(KEYS.MISTAKES, list);
   }
   return list;
@@ -250,6 +395,57 @@ export function deleteMistake(id) {
   const list = getMistakes().filter((m) => m.id !== id);
   writeJson(KEYS.MISTAKES, list);
   return list;
+}
+
+// ==================== 表达升级训练记录 & 听力跟读记录 (v2.0) ====================
+
+export function getUpgradeRecords() {
+  return readJson(KEYS.UPGRADES, []);
+}
+
+export function saveUpgradeRecord(record) {
+  const list = getUpgradeRecords();
+  const now = new Date();
+  const entry = {
+    id: `upg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    promptId: record.promptId || 'custom',
+    category: record.category || 'custom',
+    zhIntent: String(record.zhIntent || '').trim(),
+    userDraft: String(record.userDraft || '').trim(),
+    draftTier: record.draftTier || '能懂版',
+    tiers: record.tiers || {},
+    diffPoints: Array.isArray(record.diffPoints) ? record.diffPoints : [],
+    isDemo: Boolean(record.isDemo),
+    createdAt: now.toISOString()
+  };
+  list.unshift(entry);
+  writeJson(KEYS.UPGRADES, list.slice(0, 120));
+  recordDailyActivity('upgrade', now);
+  return entry;
+}
+
+export function getDictationRecords() {
+  return readJson(KEYS.DICTATIONS, []);
+}
+
+export function saveDictationRecord(record) {
+  const list = getDictationRecords();
+  const now = new Date();
+  const entry = {
+    id: `dic_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    itemId: record.itemId || '',
+    category: record.category || 'custom',
+    en: String(record.en || '').trim(),
+    userInput: String(record.userInput || '').trim(),
+    accuracy: Math.max(0, Math.min(100, Math.round(Number(record.accuracy) || 0))),
+    typoCount: Number(record.typoCount) || 0,
+    missingCount: Number(record.missingCount) || 0,
+    createdAt: now.toISOString()
+  };
+  list.unshift(entry);
+  writeJson(KEYS.DICTATIONS, list.slice(0, 200));
+  recordDailyActivity('dictation', now);
+  return entry;
 }
 
 // ==================== 收藏的表达本（地道短语 / 升级句 / 生词一键收藏） ====================
@@ -283,6 +479,8 @@ export function toggleSaveExpression(exprObj) {
     meaning: String(exprObj.meaning || '').trim(),
     example: String(exprObj.example || '').trim(),
     scenarioTitle: String(exprObj.scenarioTitle || '精选收藏').trim(),
+    tier: String(exprObj.tier || '').trim(),
+    sourceType: String(exprObj.sourceType || 'chat').trim(),
     createdAt: new Date().toISOString()
   };
   list.unshift(entry);
@@ -354,7 +552,7 @@ export function saveCompletedSession({
   }
 
   writeJson(KEYS.SESSIONS, list.slice(0, 120));
-  updateStreakOnPractice(now);
+  recordDailyActivity('chat', now);
 
   // 确保复盘中新补充提炼的典型错句也同步收入错题本（已按轮收录过的错句不重复累加次数）
   if (Array.isArray(review?.typicalMistakes)) {
@@ -438,30 +636,47 @@ function formatLocalDay(dateObj) {
   return `${y}-${m}-${d}`;
 }
 
-function updateStreakOnPractice(now = new Date()) {
-  const meta = readJson(KEYS.META, { streakDays: 0, lastPracticeDay: '' });
+export function recordDailyActivity(type = 'chat', now = new Date()) {
+  const meta = readJson(KEYS.META, { streakDays: 0, lastPracticeDay: '', activityLog: {} });
   const todayStr = formatLocalDay(now);
-  if (meta.lastPracticeDay === todayStr) return meta;
+  const log = { ...(meta.activityLog || {}) };
+  log[todayStr] = (Number(log[todayStr]) || 0) + 1;
+  meta.activityLog = log;
 
-  const yesterday = new Date(now);
-  yesterday.setDate(yesterday.getDate() - 1);
-  const yesterdayStr = formatLocalDay(yesterday);
-
-  if (meta.lastPracticeDay === yesterdayStr) {
-    meta.streakDays = (meta.streakDays || 0) + 1;
-  } else {
-    meta.streakDays = 1;
+  if (meta.lastPracticeDay !== todayStr) {
+    const yesterday = new Date(now);
+    yesterday.setDate(yesterday.getDate() - 1);
+    const yesterdayStr = formatLocalDay(yesterday);
+    if (meta.lastPracticeDay === yesterdayStr) {
+      meta.streakDays = (meta.streakDays || 0) + 1;
+    } else {
+      meta.streakDays = 1;
+    }
+    meta.lastPracticeDay = todayStr;
   }
-  meta.lastPracticeDay = todayStr;
+
   writeJson(KEYS.META, meta);
   return meta;
 }
 
+function getMondayOfCurrentWeek(now = new Date()) {
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const day = d.getDay(); // 0=周日, 1=周一
+  const diff = day === 0 ? -6 : 1 - day;
+  d.setDate(d.getDate() + diff);
+  return d;
+}
+
 export function getLearningStats() {
+  const now = new Date();
   const sessions = getSessions();
   const mistakes = getMistakes();
   const expressions = getSavedExpressions();
-  const meta = readJson(KEYS.META, { streakDays: 0, lastPracticeDay: '' });
+  const upgrades = getUpgradeRecords();
+  const dictations = getDictationRecords();
+  const settings = getSettings();
+  const meta = readJson(KEYS.META, { streakDays: 0, lastPracticeDay: '', activityLog: {} });
+  const activityLog = meta.activityLog || {};
 
   const totalSessions = sessions.length;
   const totalTurns = sessions.reduce((acc, s) => acc + (s.turnCount || 0), 0);
@@ -487,6 +702,87 @@ export function getLearningStats() {
     interaction: s.dimensions?.interaction || 80
   }));
 
+  // 四维能力雷达均值 & 最近一次对比
+  const radarAverages = totalSessions
+    ? {
+        fluency: Math.round(sessions.reduce((a, s) => a + (s.dimensions?.fluency || 80), 0) / totalSessions),
+        accuracy: Math.round(sessions.reduce((a, s) => a + (s.dimensions?.accuracy || 80), 0) / totalSessions),
+        vocabulary: Math.round(sessions.reduce((a, s) => a + (s.dimensions?.vocabulary || 80), 0) / totalSessions),
+        interaction: Math.round(sessions.reduce((a, s) => a + (s.dimensions?.interaction || 80), 0) / totalSessions)
+      }
+    : { fluency: 0, accuracy: 0, vocabulary: 0, interaction: 0 };
+
+  const latestRadar = totalSessions
+    ? {
+        fluency: sessions[0].dimensions?.fluency || 80,
+        accuracy: sessions[0].dimensions?.accuracy || 80,
+        vocabulary: sessions[0].dimensions?.vocabulary || 80,
+        interaction: sessions[0].dimensions?.interaction || 80
+      }
+    : null;
+
+  // 错误类型趋势（取最近最多 8 场）
+  const recent8 = [...sessions].reverse().slice(-8);
+  const errorTrend = recent8.map((s, idx) => {
+    const counts = {};
+    (s.review?.errorBreakdown || []).forEach((eb) => {
+      counts[eb.type] = (counts[eb.type] || 0) + (Number(eb.count) || 0);
+    });
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    return {
+      label: s.scenarioTitle.slice(0, 3) || `#${idx + 1}`,
+      counts,
+      total
+    };
+  });
+
+  let errorTrendSummary = '完成 2 场以上对话后，将自动分析你的错误类型下降趋势。';
+  if (errorTrend.length >= 2) {
+    const mid = Math.floor(errorTrend.length / 2);
+    const earlyAvg = errorTrend.slice(0, mid).reduce((a, b) => a + b.total, 0) / mid;
+    const lateAvg = errorTrend.slice(mid).reduce((a, b) => a + b.total, 0) / (errorTrend.length - mid);
+    if (lateAvg < earlyAvg) {
+      errorTrendSummary = `📉 进步明显！近期场均错误 ${lateAvg.toFixed(1)} 处，低于前期 ${earlyAvg.toFixed(1)} 处。`;
+    } else if (lateAvg === earlyAvg) {
+      errorTrendSummary = `➡️ 场均错误稳定在 ${lateAvg.toFixed(1)} 处，去错题本做同类新题检验可加速清零！`;
+    } else {
+      errorTrendSummary = `📌 近期挑战更难场景，场均检出 ${lateAvg.toFixed(1)} 处新问题，正好集中突破。`;
+    }
+  }
+
+  // 最近 7 天活跃打卡条
+  const dayNames = ['日', '一', '二', '三', '四', '五', '六'];
+  const last7Days = [];
+  for (let offset = 6; offset >= 0; offset--) {
+    const d = new Date(now);
+    d.setDate(d.getDate() - offset);
+    const key = formatLocalDay(d);
+    const count = Number(activityLog[key]) || 0;
+    last7Days.push({
+      date: key,
+      label: offset === 0 ? '今天' : `周${dayNames[d.getDay()]}`,
+      count,
+      active: count > 0
+    });
+  }
+
+  // 本周目标完成数（本周一至今累计）
+  const monday = getMondayOfCurrentWeek(now);
+  let weeklyCompleted = 0;
+  Object.entries(activityLog).forEach(([dayKey, cnt]) => {
+    const d = new Date(`${dayKey}T00:00:00`);
+    if (d >= monday && d <= now) {
+      weeklyCompleted += Number(cnt) || 0;
+    }
+  });
+  // 兼容旧版没有 activityLog 的已保存会话
+  if (weeklyCompleted === 0 && sessions.length > 0) {
+    weeklyCompleted = sessions.filter((s) => new Date(s.createdAt) >= monday).length;
+  }
+
+  const weeklyGoal = Math.max(1, Number(settings.weeklyGoal) || 5);
+  const weeklyProgressPct = Math.min(100, Math.round((weeklyCompleted / weeklyGoal) * 100));
+
   // 错题本高频分类汇总
   const errorTypeCounts = {};
   mistakes.forEach((m) => {
@@ -497,17 +793,37 @@ export function getLearningStats() {
     .map(([type, count]) => ({ type, count }))
     .sort((a, b) => b.count - a.count);
 
+  const dueMistakeCount = mistakes.filter(
+    (m) => !m.mastered && new Date(m.nextReviewAt).getTime() <= now.getTime()
+  ).length;
+
+  const avgDictationAccuracy = dictations.length
+    ? Math.round(dictations.reduce((a, d) => a + (d.accuracy || 0), 0) / dictations.length)
+    : 0;
+
   return {
     totalSessions,
     totalTurns,
     totalWords,
     avgScore,
-    streakDays: meta.streakDays || (totalSessions > 0 ? 1 : 0),
+    streakDays: meta.streakDays || (totalSessions > 0 || upgrades.length > 0 || dictations.length > 0 ? 1 : 0),
+    weeklyGoal,
+    weeklyCompleted,
+    weeklyProgressPct,
+    last7Days,
     completedScenarioIds,
     trendPoints,
+    radarAverages,
+    latestRadar,
+    errorTrend,
+    errorTrendSummary,
     mistakeCount: mistakes.length,
     unmasteredMistakeCount: mistakes.filter((m) => !m.mastered).length,
+    dueMistakeCount,
     expressionCount: expressions.length,
+    upgradeCount: upgrades.length,
+    dictationCount: dictations.length,
+    avgDictationAccuracy,
     topErrorTypes
   };
 }
@@ -518,12 +834,14 @@ export function exportAllData() {
   return JSON.stringify(
     {
       app: 'SealSpeak-English-Coach',
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       sessions: getSessions(),
       mistakes: getMistakes(),
       expressions: getSavedExpressions(),
       customScenarios: getCustomScenarios(),
+      upgrades: getUpgradeRecords(),
+      dictations: getDictationRecords(),
       meta: readJson(KEYS.META, {})
     },
     null,
@@ -540,6 +858,8 @@ export function importAllData(jsonString) {
   if (Array.isArray(data.mistakes)) writeJson(KEYS.MISTAKES, data.mistakes);
   if (Array.isArray(data.expressions)) writeJson(KEYS.EXPRESSIONS, data.expressions);
   if (Array.isArray(data.customScenarios)) writeJson(KEYS.CUSTOM_SCENARIOS, data.customScenarios);
+  if (Array.isArray(data.upgrades)) writeJson(KEYS.UPGRADES, data.upgrades);
+  if (Array.isArray(data.dictations)) writeJson(KEYS.DICTATIONS, data.dictations);
   if (data.meta && typeof data.meta === 'object') writeJson(KEYS.META, data.meta);
   return true;
 }
@@ -550,6 +870,8 @@ export function clearPracticeRecords({ keepApiKey = true } = {}) {
   getStore().removeItem(KEYS.EXPRESSIONS);
   getStore().removeItem(KEYS.CUSTOM_SCENARIOS);
   getStore().removeItem(KEYS.META);
+  getStore().removeItem(KEYS.UPGRADES);
+  getStore().removeItem(KEYS.DICTATIONS);
   if (!keepApiKey) {
     getStore().removeItem(KEYS.SETTINGS);
   }
