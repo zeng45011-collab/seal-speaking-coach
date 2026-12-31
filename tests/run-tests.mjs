@@ -21,6 +21,7 @@ import {
 } from '../src/services/demo-engine.js';
 import {
   parseRobustJson,
+  extractPartialJsonString,
   normalizeOpenAiEndpoint,
   normalizeGeminiEndpoint,
   isLiveAiConfigured,
@@ -442,7 +443,7 @@ test('sw.js 预缓存清单完整覆盖所有 src/ 下的 JS/CSS 文件且全部
   const swPath = path.join(__dirname, '..', 'sw.js');
   const swContent = fs.readFileSync(swPath, 'utf8');
   const matches = Array.from(swContent.matchAll(/'(\.\/[^']+)'/g)).map((m) => m[1]);
-  assert.ok(swContent.includes('sealspeak-pwa-v2.0.0'));
+  assert.ok(swContent.includes('sealspeak-pwa-v2.1.0'));
 
   for (const rel of matches) {
     if (rel === './') continue;
@@ -464,6 +465,20 @@ test('sw.js 预缓存清单完整覆盖所有 src/ 下的 JS/CSS 文件且全部
     const rel = './' + path.relative(projectRoot, f).replace(/\\/g, '/');
     assert.ok(matches.includes(rel), `src 资源未加入 sw.js 预缓存: ${rel}`);
   }
+});
+
+test('extractPartialJsonString 准确解析流式半截 JSON、转义符并过滤未闭合 <think>', () => {
+  assert.deepEqual(extractPartialJsonString('<think>still thinking...', 'reply'), { text: '', done: false });
+  assert.deepEqual(
+    extractPartialJsonString('<think>ok</think>```json\n{"reply": "Hi \\"Sam\\"!\\nHow'),
+    { text: 'Hi "Sam"!\nHow', done: false }
+  );
+  assert.deepEqual(
+    extractPartialJsonString('{"reply": "Great answer!", "replyTranslation": "好回答"}', 'reply'),
+    { text: 'Great answer!', done: true }
+  );
+  assert.deepEqual(extractPartialJsonString('{"reply": "Unicode \\u0041'), { text: 'Unicode A', done: false });
+  assert.deepEqual(extractPartialJsonString('{"reply": "Incomplete escape \\'), { text: 'Incomplete escape ', done: false });
 });
 
 console.log(`\n🎉 共通过 ${passed} 项核心逻辑自测！\n`);

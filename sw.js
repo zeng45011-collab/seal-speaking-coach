@@ -1,6 +1,6 @@
 // 海豹口语陪练 PWA Service Worker：预缓存全量核心静态资源，离线秒开已缓存页面、演示对话与错题本
 
-const CACHE_NAME = 'sealspeak-pwa-v2.0.0';
+const CACHE_NAME = 'sealspeak-pwa-v2.1.0';
 
 const PRECACHE_ASSETS = [
   './',

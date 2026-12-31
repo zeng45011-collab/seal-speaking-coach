@@ -2562,3 +2562,371 @@ body {
 html, body, .app-shell, .main-stage {
   overflow-x: hidden;
 }
+
+/* ==========================================================================
+   SealSpeak v2.1 弹性入场动效、列表平滑上推与 AI 逐字流式增长视觉
+   ========================================================================== */
+
+.chat-stream {
+  scroll-behavior: smooth;
+  overscroll-behavior-y: contain;
+}
+
+@keyframes bubbleSpringRight {
+  0% {
+    opacity: 0;
+    transform: translate3d(18px, 22px, 0) scale(0.88);
+  }
+  62% {
+    opacity: 1;
+    transform: translate3d(-2px, -3px, 0) scale(1.018);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes bubbleSpringLeft {
+  0% {
+    opacity: 0;
+    transform: translate3d(-18px, 22px, 0) scale(0.88);
+  }
+  62% {
+    opacity: 1;
+    transform: translate3d(2px, -3px, 0) scale(1.014);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes avatarPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.55) translateY(8px);
+  }
+  68% {
+    opacity: 1;
+    transform: scale(1.1) translateY(-1px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes cardSpringUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0) scale(0.965);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -2px, 0) scale(1.006);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes softFadeRise {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes cursorBlink {
+  0%, 45% { opacity: 1; }
+  55%, 100% { opacity: 0.12; }
+}
+
+@keyframes diagPulse {
+  0%, 100% { opacity: 0.65; transform: scale(0.985); }
+  50% { opacity: 1; transform: scale(1); }
+}
+
+.msg-enter-user {
+  transform-origin: bottom right;
+  animation: bubbleSpringRight 0.42s cubic-bezier(0.22, 1.18, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+.msg-enter-ai .ai-bubble {
+  transform-origin: bottom left;
+  animation: bubbleSpringLeft 0.44s cubic-bezier(0.22, 1.18, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+.msg-enter-ai .ai-avatar {
+  animation: avatarPop 0.38s cubic-bezier(0.22, 1.28, 0.36, 1) both;
+}
+
+.typing-enter .ai-bubble {
+  animation: softFadeRise 0.28s cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+
+.typing-enter .ai-avatar {
+  animation: avatarPop 0.3s cubic-bezier(0.22, 1.2, 0.36, 1) both;
+}
+
+.fb-enter {
+  transform-origin: top center;
+  animation: cardSpringUp 0.4s cubic-bezier(0.22, 1.12, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+.fb-body {
+  animation: softFadeRise 0.26s ease both;
+}
+
+.diagnosing-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1.5px solid #cbd5e1;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 800;
+  box-shadow: 0 2px 0 #e2e8f0;
+  animation: softFadeRise 0.24s ease both, diagPulse 1.2s ease-in-out 0.24s infinite;
+}
+
+/* AI 逐字流式生长光标与平滑过渡 */
+.ai-bubble.is-streaming {
+  cursor: pointer;
+  border-color: var(--brand-soft-border);
+  box-shadow: 0 3px 0 #96f2d7, 0 8px 20px rgba(18, 184, 134, 0.08);
+  transition: border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.ai-bubble {
+  transition: border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.stream-cursor {
+  display: inline-block;
+  width: 2.5px;
+  height: 1.06em;
+  margin-left: 2px;
+  border-radius: 2px;
+  background: var(--brand);
+  vertical-align: -0.14em;
+  box-shadow: 0 0 6px rgba(18, 184, 134, 0.45);
+  animation: cursorBlink 0.78s ease-in-out infinite;
+}
+
+.stream-waiting-hint {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.bubble-actions.is-hidden,
+.bubble-zh-text.is-hidden {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0);
+  pointer-events: none;
+  max-height: 0;
+  margin-top: 0;
+  padding-top: 0;
+  overflow: hidden;
+  border-top-color: transparent;
+}
+
+.bubble-actions-reveal {
+  animation: softFadeRise 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.bubble-zh-reveal {
+  animation: softFadeRise 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* 抽屉、升级三档卡、听写结果卡也拥有丝滑入场 */
+.hint-drawer {
+  animation: cardSpringUp 0.3s cubic-bezier(0.22, 1.15, 0.36, 1) both;
+}
+
+.upgrade-result-card,
+.dict-result-card {
+  animation: cardSpringUp 0.38s cubic-bezier(0.22, 1.12, 0.36, 1) both;
+}
+
+.tier-ladder .tier-card {
+  animation: cardSpringUp 0.38s cubic-bezier(0.22, 1.12, 0.36, 1) both;
+}
+.tier-ladder .tier-card:nth-child(1) { animation-delay: 0.04s; }
+.tier-ladder .tier-card:nth-child(2) { animation-delay: 0.11s; }
+.tier-ladder .tier-card:nth-child(3) { animation-delay: 0.18s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-enter-user,
+  .msg-enter-ai .ai-bubble,
+  .msg-enter-ai .ai-avatar,
+  .typing-enter .ai-bubble,
+  .typing-enter .ai-avatar,
+  .fb-enter,
+  .fb-body,
+  .diagnosing-pill,
+  .bubble-actions-reveal,
+  .bubble-zh-reveal,
+  .hint-drawer,
+  .upgrade-result-card,
+  .dict-result-card,
+  .tier-ladder .tier-card,
+  .stream-cursor,
+  .route-transition-in {
+    animation: none !important;
+  }
+  .chat-stream {
+    scroll-behavior: auto;
+  }
+  .fb-collapse-wrap,
+  .fb-collapse-inner,
+  .scroll-bottom-fab,
+  .app-shell.chat-locked {
+    transition: none !important;
+  }
+}
+
+/* ---------- 4. 纠错卡片展开/收起高度平滑过渡 ---------- */
+.fb-collapse-wrap {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows 0.3s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease;
+}
+
+.fb-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+  transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.feedback-card.is-collapsed .fb-collapse-wrap {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+.feedback-card.is-collapsed .fb-collapse-inner {
+  transform: translate3d(0, -6px, 0);
+}
+
+.feedback-card.is-collapsed .fb-body {
+  animation: none;
+}
+
+.fb-chevron {
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  display: inline-block;
+}
+
+/* ---------- 5. 发送按钮缩放反馈、输入框清空过渡 & 软键盘跟随 ---------- */
+.app-shell.chat-locked {
+  height: var(--vv-height, 100dvh);
+  transition: height 0.18s ease-out;
+}
+
+.send-btn {
+  transition: transform 0.14s cubic-bezier(0.22, 1.28, 0.36, 1), opacity 0.18s ease;
+}
+
+.send-btn:active:not(:disabled) {
+  transform: scale(0.92) translateY(2px);
+}
+
+.chat-textarea {
+  transition: opacity 0.18s ease, background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.chat-textarea.just-sent {
+  opacity: 0.45;
+  background-color: var(--brand-soft);
+}
+
+/* ---------- 6. 页面切换淡入滑动过渡 ---------- */
+@keyframes routeSlideFade {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.route-transition-in {
+  animation: routeSlideFade 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+/* ---------- 8. 回到底部悬浮按钮 & 失败重发 ---------- */
+.chat-stream-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.scroll-bottom-fab {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  z-index: 18;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  backdrop-filter: blur(8px);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 800;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.22);
+  opacity: 0;
+  transform: translate3d(0, 12px, 0) scale(0.88);
+  pointer-events: none;
+  transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.22, 1.2, 0.36, 1);
+}
+
+.scroll-bottom-fab.visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  pointer-events: auto;
+}
+
+.scroll-bottom-fab:active {
+  transform: scale(0.94);
+}
+
+.user-bubble.is-failed {
+  background: #e11d48;
+  box-shadow: 0 3px 0 #be123c;
+}
+
+.retry-send-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: #fff1f2;
+  color: #be123c;
+  border: 1.5px solid #fda4af;
+  font-size: 12px;
+  font-weight: 800;
+  animation: softFadeRise 0.24s ease both;
+}

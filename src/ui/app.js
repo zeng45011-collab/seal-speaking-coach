@@ -184,11 +184,26 @@ export function initApp() {
     renderApp();
   });
 
+  // 监听手机软键盘弹起/收起 (visualViewport)，平滑调整聊天容器高度避免跳动
+  if (window.visualViewport) {
+    const syncViewportHeight = () => {
+      const h = Math.round(window.visualViewport.height);
+      document.documentElement.style.setProperty('--vv-height', `${h}px`);
+      if (state.route === 'chat') {
+        smoothScrollChat(document.getElementById('chat-stream'), { force: false });
+      }
+    };
+    window.visualViewport.addEventListener('resize', syncViewportHeight);
+    syncViewportHeight();
+  }
+
   bindGlobalEvents();
   renderApp();
 }
 
-function renderApp({ scrollChatToBottom = false } = {}) {
+let lastRenderedRoute = null;
+
+function renderApp({ scrollChatToBottom = false, smoothScroll = false } = {}) {
   const root = document.getElementById('app');
   if (!root) return;
 
@@ -214,11 +229,13 @@ function renderApp({ scrollChatToBottom = false } = {}) {
   const liveAi = isLiveAiConfigured(settings);
   const isImmersiveChat = state.route === 'chat';
   const isReviewPage = state.route === 'review';
+  const routeChanged = lastRenderedRoute !== null && lastRenderedRoute !== state.route;
+  lastRenderedRoute = state.route;
 
   root.innerHTML = `
     <div class="app-shell ${isImmersiveChat ? 'chat-locked' : ''}">
       ${renderDesktopSidebar(stats, liveAi)}
-      <main class="main-stage ${isImmersiveChat ? 'immersive-stage' : ''} ${isReviewPage ? 'review-stage' : ''}">
+      <main class="main-stage ${isImmersiveChat ? 'immersive-stage' : ''} ${isReviewPage ? 'review-stage' : ''} ${routeChanged ? 'route-transition-in' : ''}">
         ${
           !state.isOnline
             ? `<div class="offline-banner">📴 当前离线 · 已缓存场景演示、表达升级、听力跟读与错题复习均可继续使用</div>`
@@ -231,14 +248,21 @@ function renderApp({ scrollChatToBottom = false } = {}) {
     ${renderModals(settings, liveAi)}
   `;
 
-  // 恢复聊天滚动位置或滚到底部
+  // 恢复聊天滚动位置或平滑上推到底部，并绑定「回到底部」悬浮按钮显示逻辑
   const newStream = document.getElementById('chat-stream');
   if (newStream) {
+    bindChatScrollFab(newStream);
     if (scrollChatToBottom) {
-      newStream.scrollTop = newStream.scrollHeight;
+      if (smoothScroll) {
+        if (prevScrollTop !== null) newStream.scrollTo({ top: prevScrollTop, behavior: 'auto' });
+        smoothScrollChat(newStream, { force: true });
+      } else {
+        newStream.scrollTo({ top: newStream.scrollHeight, behavior: 'auto' });
+      }
     } else if (prevScrollTop !== null) {
-      newStream.scrollTop = prevScrollTop;
+      newStream.scrollTo({ top: prevScrollTop, behavior: 'auto' });
     }
+    updateScrollBottomFab(newStream);
   }
 
   // 恢复聊天草稿内容高度
@@ -247,6 +271,38 @@ function renderApp({ scrollChatToBottom = false } = {}) {
     newTextarea.value = state.activeSession.draft;
     autoResizeTextarea(newTextarea);
   }
+}
+
+function updateScrollBottomFab(streamEl) {
+  const fab = document.getElementById('scroll-bottom-fab');
+  if (!fab || !streamEl) return;
+  const distFromBottom = streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
+  fab.classList.toggle('visible', distFromBottom > 140);
+}
+
+function bindChatScrollFab(streamEl) {
+  if (!streamEl || streamEl.dataset.fabBound === '1') return;
+  streamEl.dataset.fabBound = '1';
+  streamEl.addEventListener(
+    'scroll',
+    () => updateScrollBottomFab(streamEl),
+    { passive: true }
+  );
+}
+
+function smoothScrollChat(streamEl, { force = false, instant = false } = {}) {
+  const el = streamEl || document.getElementById('chat-stream');
+  if (!el) return;
+  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+  if (!force && distFromBottom > 180) return;
+  requestAnimationFrame(() => {
+    const liveEl = document.getElementById('chat-stream');
+    if (!liveEl) return;
+    liveEl.scrollTo({
+      top: liveEl.scrollHeight,
+      behavior: instant ? 'auto' : 'smooth'
+    });
+  });
 }
 
 function renderDesktopSidebar(stats, liveAi) {
@@ -947,6 +1003,7 @@ function renderChatView(settings, liveAi) {
       </div>
     </header>
 
+    <div class="chat-stream-wrap">
     <div class="chat-stream" id="chat-stream">
       <div class="chat-tip-banner">
         <span>${
@@ -971,7 +1028,7 @@ function renderChatView(settings, liveAi) {
 
       ${
         sess.sending
-          ? `<div class="msg-row-ai">
+          ? `<div class="msg-row-ai typing-enter" id="chat-typing-row">
               <div class="ai-avatar">${scenario.icon}</div>
               <div class="ai-bubble">
                 <div class="ai-speaker-name">${escapeHtml(scenario.roleName)} 正在思考与诊断你的回答...</div>
@@ -989,6 +1046,10 @@ function renderChatView(settings, liveAi) {
             </div>`
           : ''
       }
+    </div>
+    <button type="button" class="scroll-bottom-fab" id="scroll-bottom-fab" data-action="scroll-to-bottom" aria-label="回到底部最新消息">
+      ↓ 回到底部
+    </button>
     </div>
 
     <footer class="chat-dock">
@@ -1029,23 +1090,27 @@ function renderChatView(settings, liveAi) {
   `;
 }
 
-function renderAiMessageBubble(msg, scenario, settings, sess, activeTtsId) {
-  const showZh = settings.showTranslation || Boolean(sess.transOpenMap[msg.id]);
+function renderAiMessageBubble(msg, scenario, settings, sess, activeTtsId, { animateEnter = false, isStreaming = false } = {}) {
+  const showZh = settings.showTranslation || Boolean(sess.transOpenMap?.[msg.id]);
   const ttsId = `tts_msg_${msg.id}`;
   const isSpeaking = activeTtsId === ttsId;
+  const streamingNow = isStreaming || (sess.streamingMsgId === msg.id);
+  const displayEn = streamingNow
+    ? `<span class="stream-text">${escapeHtml(msg.content || '')}</span><span class="stream-cursor" aria-hidden="true"></span>`
+    : renderTappableEnglish(msg.content);
 
   return `
-    <div class="msg-row-ai">
+    <div class="msg-row-ai ${animateEnter ? 'msg-enter-ai' : ''}" id="msg-row-${msg.id}">
       <div class="ai-avatar">${scenario.icon}</div>
-      <div class="ai-bubble">
+      <div class="ai-bubble ${streamingNow ? 'is-streaming' : ''}" id="ai-bubble-${msg.id}" data-action="${streamingNow ? 'skip-stream' : ''}" data-msg-id="${msg.id}">
         <div class="ai-speaker-name">${escapeHtml(scenario.roleName)}</div>
-        <div class="bubble-en-text">${renderTappableEnglish(msg.content)}</div>
+        <div class="bubble-en-text" id="stream-en-${msg.id}">${displayEn}</div>
         ${
-          showZh && msg.translation
-            ? `<div class="bubble-zh-text">${escapeHtml(msg.translation)}</div>`
-            : ''
+          msg.translation
+            ? `<div class="bubble-zh-text ${showZh && !streamingNow ? 'bubble-zh-reveal' : 'is-hidden'}" id="msg-zh-${msg.id}">${escapeHtml(msg.translation)}</div>`
+            : `<div class="bubble-zh-text is-hidden" id="msg-zh-${msg.id}"></div>`
         }
-        <div class="bubble-actions">
+        <div class="bubble-actions ${streamingNow ? 'is-hidden' : ''}" id="msg-actions-${msg.id}">
           <button
             class="bubble-act-btn ${isSpeaking ? 'speaking' : ''}"
             data-action="speak-text"
@@ -1067,17 +1132,9 @@ function renderAiMessageBubble(msg, scenario, settings, sess, activeTtsId) {
   `;
 }
 
-function renderUserMessageWithFeedback(msg, idx, totalLen, scenario, settings, sess, activeTtsId) {
+function renderFeedbackCardHtml(msg, scenario, sess, activeTtsId, { animateEnter = false } = {}) {
   const fb = msg.feedback;
-  if (!fb) {
-    return `
-      <div class="msg-group-user">
-        <div class="user-bubble">${escapeHtml(msg.content)}</div>
-      </div>
-    `;
-  }
-
-  // 默认展开最新一轮反馈卡，历史轮次也可自由点击折叠/展开
+  if (!fb) return '';
   const isCollapsed = Boolean(sess.collapsedMap[msg.id]);
   const corrCount = fb.corrections?.length || 0;
   const avgTurnScore = Math.round(
@@ -1085,10 +1142,7 @@ function renderUserMessageWithFeedback(msg, idx, totalLen, scenario, settings, s
   );
 
   return `
-    <div class="msg-group-user">
-      <div class="user-bubble">${escapeHtml(msg.content)}</div>
-
-      <div class="feedback-card ${corrCount === 0 ? 'perfect' : ''}">
+      <div class="feedback-card ${corrCount === 0 ? 'perfect' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${animateEnter ? 'fb-enter' : ''}" id="fb-card-${msg.id}">
         <button class="fb-header" data-action="toggle-feedback-card" data-msg-id="${msg.id}">
           <div class="fb-header-left">
             <span class="fb-score-pill">🌟 ${avgTurnScore}分</span>
@@ -1097,12 +1151,12 @@ function renderUserMessageWithFeedback(msg, idx, totalLen, scenario, settings, s
             </span>
             <span class="fb-subscores">流利 ${fb.scores?.fluency} · 准确 ${fb.scores?.accuracy} · 词汇 ${fb.scores?.vocabulary}</span>
           </div>
-          <span class="fb-chevron">${isCollapsed ? '展开 ▾' : '收起 ▴'}</span>
+          <span class="fb-chevron" id="fb-chev-${msg.id}">${isCollapsed ? '展开 ▾' : '收起 ▴'}</span>
         </button>
 
-        ${
-          !isCollapsed
-            ? `<div class="fb-body">
+        <div class="fb-collapse-wrap">
+          <div class="fb-collapse-inner">
+            <div class="fb-body">
                 <!-- 1. 亮点鼓励表扬 -->
                 <div class="fb-praise-box">
                   <span style="font-size:18px;line-height:1">👏</span>
@@ -1177,10 +1231,38 @@ function renderUserMessageWithFeedback(msg, idx, totalLen, scenario, settings, s
                       </div>`
                     : ''
                 }
-              </div>`
-            : ''
-        }
+            </div>
+          </div>
+        </div>
       </div>
+  `;
+}
+
+function renderUserMessageWithFeedback(msg, idx, totalLen, scenario, settings, sess, activeTtsId, { animateEnter = false } = {}) {
+  if (msg.failed) {
+    return `
+      <div class="msg-group-user ${animateEnter ? 'msg-enter-user' : ''}" id="msg-user-group-${msg.id}">
+        <div class="user-bubble is-failed">${escapeHtml(msg.content)}</div>
+        <button type="button" class="retry-send-btn" data-action="retry-failed-msg" data-msg-id="${msg.id}">
+          ⚠️ 发送失败 · 点此重发
+        </button>
+      </div>
+    `;
+  }
+  const fb = msg.feedback;
+  if (!fb) {
+    return `
+      <div class="msg-group-user ${animateEnter ? 'msg-enter-user' : ''}" id="msg-user-group-${msg.id}">
+        <div class="user-bubble">${escapeHtml(msg.content)}</div>
+        ${sess.sending ? `<div class="diagnosing-pill" id="diag-pill-${msg.id}">🔍 教练正在诊断这句英文...</div>` : ''}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="msg-group-user ${animateEnter ? 'msg-enter-user' : ''}" id="msg-user-group-${msg.id}">
+      <div class="user-bubble">${escapeHtml(msg.content)}</div>
+      ${renderFeedbackCardHtml(msg, scenario, sess, activeTtsId)}
     </div>
   `;
 }
@@ -2501,24 +2583,192 @@ function openScenarioPrep(scenarioId) {
   renderApp();
 }
 
+function cancelActiveStream() {
+  const sess = state.activeSession;
+  if (!sess) return;
+  if (sess.streamRafId) {
+    cancelAnimationFrame(sess.streamRafId);
+    sess.streamRafId = null;
+  }
+  if (sess.streamFinish) {
+    const fn = sess.streamFinish;
+    sess.streamFinish = null;
+    fn();
+  }
+  if (sess.abortController) {
+    try { sess.abortController.abort(); } catch {}
+    sess.abortController = null;
+  }
+  sess.streamingMsgId = null;
+}
+
+function updateChatTopProgress(sess) {
+  if (!sess) return;
+  const userTurnCount = sess.messages.filter((m) => m.role === 'user').length;
+  const targetTurns = sess.scenario?.targetTurns || 5;
+  const pct = Math.min(100, Math.round((userTurnCount / targetTurns) * 100));
+  const fill = document.querySelector('.goal-progress-fill');
+  if (fill) fill.style.width = `${pct}%`;
+  const txt = document.querySelector('.goal-progress-text');
+  if (txt) txt.textContent = `进度 ${userTurnCount}/${targetTurns} 轮`;
+  const finBtn = document.querySelector('.chat-finish-btn');
+  if (finBtn) {
+    finBtn.classList.toggle('btn-amber', userTurnCount >= 1);
+    finBtn.classList.toggle('btn-outline', userTurnCount < 1);
+  }
+}
+
+function setChatInputBusy(busy) {
+  const box = document.getElementById('chat-input-box');
+  if (box) box.disabled = busy;
+  const sendBtn = document.querySelector('.send-btn');
+  if (sendBtn) sendBtn.disabled = busy;
+  const finBtn = document.querySelector('.chat-finish-btn');
+  if (finBtn) finBtn.disabled = busy;
+  const hintBtn = document.querySelector('[data-action="toggle-hint"]');
+  if (hintBtn) hintBtn.disabled = busy;
+}
+
+function finalizeStreamedMessage(msgObj, settings) {
+  const sess = state.activeSession;
+  if (!sess || sess.streamingMsgId !== msgObj.id) return;
+  if (sess.streamRafId) {
+    cancelAnimationFrame(sess.streamRafId);
+    sess.streamRafId = null;
+  }
+  sess.streamingMsgId = null;
+  sess.streamFinish = null;
+
+  const bubbleEl = document.getElementById(`ai-bubble-${msgObj.id}`);
+  if (bubbleEl) {
+    bubbleEl.classList.remove('is-streaming');
+    bubbleEl.setAttribute('data-action', '');
+  }
+
+  const enEl = document.getElementById(`stream-en-${msgObj.id}`);
+  if (enEl) {
+    enEl.innerHTML = renderTappableEnglish(msgObj.content);
+  }
+
+  const showZh = settings.showTranslation || Boolean(sess.transOpenMap?.[msgObj.id]);
+  const zhEl = document.getElementById(`msg-zh-${msgObj.id}`);
+  if (zhEl && msgObj.translation) {
+    zhEl.textContent = msgObj.translation;
+    if (showZh) {
+      zhEl.classList.remove('is-hidden');
+      zhEl.classList.add('bubble-zh-reveal');
+    }
+  }
+
+  const actEl = document.getElementById(`msg-actions-${msgObj.id}`);
+  if (actEl) {
+    const ttsId = `tts_msg_${msgObj.id}`;
+    actEl.innerHTML = `
+      <button
+        class="bubble-act-btn ${getActiveSpeakingId() === ttsId ? 'speaking' : ''}"
+        data-action="speak-text"
+        data-tts-id="${ttsId}"
+        data-text="${escapeHtml(msgObj.content)}"
+      >${getActiveSpeakingId() === ttsId ? '⏹ 停止朗读' : '🔊 朗读跟读'}</button>
+      ${
+        msgObj.translation
+          ? `<button class="bubble-act-btn" data-action="toggle-msg-trans" data-msg-id="${msgObj.id}">
+              译 ${showZh ? '收起' : '中文'}
+            </button>`
+          : ''
+      }
+    `;
+    actEl.classList.remove('is-hidden');
+    actEl.classList.add('bubble-actions-reveal');
+  }
+
+  smoothScrollChat(document.getElementById('chat-stream'), { force: false });
+}
+
+function streamMessageIntoDom(msgObj, targetText, settings) {
+  const sess = state.activeSession;
+  if (!sess) return Promise.resolve();
+
+  const fullText = String(targetText || '');
+  msgObj.content = fullText;
+  sess.streamingMsgId = msgObj.id;
+
+  const enEl = document.getElementById(`stream-en-${msgObj.id}`);
+  const streamEl = document.getElementById('chat-stream');
+  if (!enEl) {
+    finalizeStreamedMessage(msgObj, settings);
+    return Promise.resolve();
+  }
+
+  // 根据句子长度自适应吐字节奏，保持总时长舒适（约 1.2s ~ 2.6s）
+  const baseStepMs = Math.max(12, Math.min(26, Math.round(2100 / Math.max(25, fullText.length))));
+  let cursor = 0;
+  let lastHeight = streamEl ? streamEl.scrollHeight : 0;
+  let nextTickAt = performance.now();
+
+  return new Promise((resolve) => {
+    const finishNow = () => {
+      if (sess.streamRafId) {
+        cancelAnimationFrame(sess.streamRafId);
+        sess.streamRafId = null;
+      }
+      finalizeStreamedMessage(msgObj, settings);
+      resolve();
+    };
+    sess.streamFinish = finishNow;
+
+    const tick = (now) => {
+      if (!state.activeSession || state.activeSession.id !== sess.id || sess.streamingMsgId !== msgObj.id) {
+        resolve();
+        return;
+      }
+      if (now >= nextTickAt) {
+        // 每帧推进 1~2 字符确保长句也丝滑跟手
+        const stepChars = fullText.length > 150 ? 2 : 1;
+        cursor = Math.min(fullText.length, cursor + stepChars);
+        const slice = fullText.slice(0, cursor);
+        enEl.innerHTML = `<span class="stream-text">${escapeHtml(slice)}</span><span class="stream-cursor" aria-hidden="true"></span>`;
+
+        const curStream = document.getElementById('chat-stream');
+        if (curStream && curStream.scrollHeight !== lastHeight) {
+          lastHeight = curStream.scrollHeight;
+          smoothScrollChat(curStream, { force: false });
+        }
+
+        if (cursor >= fullText.length) {
+          finishNow();
+          return;
+        }
+        const lastChar = slice[slice.length - 1];
+        const pauseExtra = /[.?!]/.test(lastChar) ? 95 : /[,;:]/.test(lastChar) ? 45 : 0;
+        nextTickAt = now + baseStepMs + pauseExtra;
+      }
+      sess.streamRafId = requestAnimationFrame(tick);
+    };
+
+    sess.streamRafId = requestAnimationFrame(tick);
+  });
+}
+
 function startChatSession() {
   const sc = findAnyScenario(state.prepScenarioId);
   if (!sc) return;
   stopSpeaking();
+  cancelActiveStream();
 
   const openingMsgId = `msg_open_${Date.now()}`;
+  const openingMsg = {
+    id: openingMsgId,
+    role: 'assistant',
+    content: sc.opening.en,
+    translation: sc.opening.zh
+  };
+
   state.activeSession = {
     id: `sess_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     scenario: sc,
     difficulty: state.selectedDifficulty,
-    messages: [
-      {
-        id: openingMsgId,
-        role: 'assistant',
-        content: sc.opening.en,
-        translation: sc.opening.zh
-      }
-    ],
+    messages: [openingMsg],
     collapsedMap: {},
     transOpenMap: {},
     hintOpen: false,
@@ -2527,21 +2777,36 @@ function startChatSession() {
     phrasesOpen: false,
     sending: false,
     reviewing: false,
-    draft: ''
+    draft: '',
+    streamingMsgId: openingMsgId,
+    streamRafId: null,
+    streamFinish: null,
+    abortController: null
   };
   state.prepScenarioId = null;
   state.route = 'chat';
   renderApp({ scrollChatToBottom: true });
 
+  // 为开场白加上弹性入场 + 逐字流式生长
+  const openRow = document.getElementById(`msg-row-${openingMsgId}`);
+  if (openRow) openRow.classList.add('msg-enter-ai');
+
   const settings = getSettings();
-  if (settings.autoTts) {
-    toggleSpeakText(sc.opening.en, { id: `tts_msg_${openingMsgId}`, rate: settings.ttsRate });
-  }
+  streamMessageIntoDom(openingMsg, sc.opening.en, settings).then(() => {
+    if (settings.autoTts && state.activeSession?.id) {
+      toggleSpeakText(sc.opening.en, { id: `tts_msg_${openingMsgId}`, rate: settings.ttsRate });
+    }
+  });
 }
 
 async function handleSendUserAnswer() {
   const sess = state.activeSession;
   if (!sess || sess.sending || sess.reviewing) return;
+
+  // 若上一个 AI 气泡仍在流式收尾，先立即补全再发送新回答
+  if (sess.streamingMsgId && sess.streamFinish) {
+    sess.streamFinish();
+  }
 
   const box = document.getElementById('chat-input-box');
   const text = String(box ? box.value : sess.draft || '').trim();
@@ -2551,7 +2816,6 @@ async function handleSendUserAnswer() {
     return;
   }
 
-  // 检测若全是中文字符，友善提醒用英文作答
   if (/[\u4e00-\u9fa5]/.test(text) && !/[a-zA-Z]{2,}/.test(text)) {
     showToast('请试着用英文打字作答哦！卡壳可以点「💡 我想不出来」看句型提示');
     return;
@@ -2559,12 +2823,26 @@ async function handleSendUserAnswer() {
 
   stopSpeaking();
 
-  // 将之前轮次的纠错卡温和折叠，只默认展开最新一轮，保持对话流清爽不打断节奏
+  // 1. 温和收起旧反馈卡（直接切换 class 触发平滑高度过渡，不重建 DOM）
   sess.messages.forEach((m) => {
-    if (m.role === 'user' && m.feedback) {
+    if (m.role === 'user' && m.feedback && !sess.collapsedMap[m.id]) {
       sess.collapsedMap[m.id] = true;
+      const oldCard = document.getElementById(`fb-card-${m.id}`);
+      if (oldCard) {
+        oldCard.classList.add('is-collapsed');
+        const chev = document.getElementById(`fb-chev-${m.id}`);
+        if (chev) chev.textContent = '展开 ▾';
+      }
     }
   });
+
+  // 关闭提示抽屉（若开着）
+  if (sess.hintOpen || sess.phrasesOpen) {
+    sess.hintOpen = false;
+    sess.hintData = null;
+    sess.phrasesOpen = false;
+    document.querySelectorAll('.hint-drawer').forEach((d) => d.remove());
+  }
 
   const userMsg = {
     id: `msg_u_${Date.now()}`,
@@ -2575,27 +2853,112 @@ async function handleSendUserAnswer() {
 
   sess.messages.push(userMsg);
   sess.draft = '';
-  sess.hintOpen = false;
-  sess.hintData = null;
-  sess.phrasesOpen = false;
   sess.sending = true;
-  if (box) box.value = '';
-  renderApp({ scrollChatToBottom: true });
 
+  if (box) {
+    box.classList.add('just-sent');
+    setTimeout(() => {
+      box.value = '';
+      autoResizeTextarea(box);
+      box.classList.remove('just-sent');
+    }, 110);
+  }
+  setChatInputBusy(true);
+  updateChatTopProgress(sess);
+
+  // 2. 增量插入用户弹性入场气泡 + 诊断呼吸胶囊，并平滑上推列表
+  const streamEl = document.getElementById('chat-stream');
   const settings = getSettings();
+  if (streamEl) {
+    streamEl.insertAdjacentHTML(
+      'beforeend',
+      renderUserMessageWithFeedback(userMsg, sess.messages.length - 1, sess.messages.length, sess.scenario, settings, sess, getActiveSpeakingId(), { animateEnter: true })
+    );
+    smoothScrollChat(streamEl, { force: true });
+  }
+
+  // 3. 稍微停顿 150ms 后滑入 AI 思考中气泡，营造真实对话节奏
+  await new Promise((r) => setTimeout(r, 150));
+  if (!state.activeSession || state.activeSession.id !== sess.id) return;
+
+  if (streamEl && !document.getElementById('chat-typing-row')) {
+    streamEl.insertAdjacentHTML(
+      'beforeend',
+      `<div class="msg-row-ai typing-enter" id="chat-typing-row">
+        <div class="ai-avatar">${sess.scenario.icon}</div>
+        <div class="ai-bubble">
+          <div class="ai-speaker-name">${escapeHtml(sess.scenario.roleName)} 正在思考与诊断你的回答...</div>
+          <div class="typing-dots"><span></span><span></span><span></span></div>
+        </div>
+      </div>`
+    );
+    smoothScrollChat(streamEl, { force: true });
+  }
+
+  const aiMsgId = `msg_a_${Date.now()}`;
+  const aiMsg = {
+    id: aiMsgId,
+    role: 'assistant',
+    content: '',
+    translation: ''
+  };
+  let realStreamStarted = false;
+  let lastScrollHeight = streamEl ? streamEl.scrollHeight : 0;
+
+  const ensureAiBubbleInserted = (initialContent = '') => {
+    const curStream = document.getElementById('chat-stream');
+    if (!curStream) return;
+    const typingEl = document.getElementById('chat-typing-row');
+    if (typingEl) typingEl.remove();
+
+    if (!document.getElementById(`msg-row-${aiMsgId}`)) {
+      aiMsg.content = initialContent;
+      sess.streamingMsgId = aiMsgId;
+      curStream.insertAdjacentHTML(
+        'beforeend',
+        renderAiMessageBubble(aiMsg, sess.scenario, settings, sess, getActiveSpeakingId(), { animateEnter: true, isStreaming: true })
+      );
+      lastScrollHeight = curStream.scrollHeight;
+      smoothScrollChat(curStream, { force: true });
+    }
+  };
+
   try {
-    const res = await generateTurnResponse({
+    const isLive = isLiveAiConfigured(settings);
+    const turnPromise = generateTurnResponse({
       settings,
       scenario: sess.scenario,
       difficulty: sess.difficulty,
       messages: sess.messages.slice(0, -1),
-      userText: text
+      userText: text,
+      onReplyDelta: (partialText) => {
+        if (!state.activeSession || state.activeSession.id !== sess.id) return;
+        realStreamStarted = true;
+        ensureAiBubbleInserted(partialText);
+        aiMsg.content = partialText;
+        const enEl = document.getElementById(`stream-en-${aiMsgId}`);
+        if (enEl) {
+          enEl.innerHTML = `<span class="stream-text">${escapeHtml(partialText)}</span><span class="stream-cursor" aria-hidden="true"></span>`;
+        }
+        const curStream = document.getElementById('chat-stream');
+        if (curStream && curStream.scrollHeight !== lastScrollHeight) {
+          lastScrollHeight = curStream.scrollHeight;
+          smoothScrollChat(curStream, { force: false });
+        }
+      }
     });
 
-    userMsg.feedback = res.feedback;
-    sess.collapsedMap[userMsg.id] = false; // 最新一轮展开展示纠错
+    // 演示模式下留出 320ms 自然呼吸感再揭晓纠错卡与逐字吐字
+    const [res] = await Promise.all([
+      turnPromise,
+      isLive ? Promise.resolve() : new Promise((r) => setTimeout(r, 320))
+    ]);
 
-    // 自动把本轮检出的纠错记入本地错题本
+    if (!state.activeSession || state.activeSession.id !== sess.id) return;
+
+    // 4. 先将诊断呼吸胶囊平滑替换为带弹性展开的「每答纠错反馈卡」
+    userMsg.feedback = res.feedback;
+    sess.collapsedMap[userMsg.id] = false;
     if (res.feedback?.corrections?.length) {
       addMistakesFromTurn(res.feedback.corrections, {
         fullSentence: text,
@@ -2604,26 +2967,61 @@ async function handleSendUserAnswer() {
       });
     }
 
-    const aiMsgId = `msg_a_${Date.now()}`;
-    sess.messages.push({
-      id: aiMsgId,
-      role: 'assistant',
-      content: res.reply,
-      translation: res.replyTranslation || ''
-    });
+    const diagPill = document.getElementById(`diag-pill-${userMsg.id}`);
+    const fbHtml = renderFeedbackCardHtml(userMsg, sess.scenario, sess, getActiveSpeakingId(), { animateEnter: true });
+    if (diagPill) {
+      diagPill.outerHTML = fbHtml;
+    } else {
+      const userGroup = document.getElementById(`msg-user-group-${userMsg.id}`);
+      if (userGroup && !document.getElementById(`fb-card-${userMsg.id}`)) {
+        userGroup.insertAdjacentHTML('beforeend', fbHtml);
+      }
+    }
+    smoothScrollChat(document.getElementById('chat-stream'), { force: false });
 
+    // 5. 把 AI 回复推进会话记录，并按真 SSE 收尾 或 前端打字机逐字生长
+    aiMsg.content = res.reply;
+    aiMsg.translation = res.replyTranslation || '';
+    sess.messages.push(aiMsg);
     sess.sending = false;
-    renderApp({ scrollChatToBottom: true });
+    setChatInputBusy(false);
 
-    if (settings.autoTts) {
+    if (realStreamStarted) {
+      // 真 SSE 已经逐字长出来，直接收尾升级为可点词查义 + 淡入译文与朗读按钮
+      ensureAiBubbleInserted(res.reply);
+      finalizeStreamedMessage(aiMsg, settings);
+    } else {
+      // 演示模式 / 非 SSE 返回：短停 120ms 后让 AI 气泡弹性滑入并逐字长出来
+      await new Promise((r) => setTimeout(r, 120));
+      if (!state.activeSession || state.activeSession.id !== sess.id) return;
+      ensureAiBubbleInserted('');
+      await streamMessageIntoDom(aiMsg, res.reply, settings);
+    }
+
+    if (settings.autoTts && state.activeSession?.id === sess.id) {
       toggleSpeakText(res.reply, { id: `tts_msg_${aiMsgId}`, rate: settings.ttsRate });
     }
   } catch (err) {
     sess.sending = false;
-    // 回滚刚才未成功发送的消息回输入框，绝不丢失用户辛苦打的英文！
-    sess.messages.pop();
+    document.getElementById('chat-typing-row')?.remove();
+    document.getElementById(`msg-row-${aiMsgId}`)?.remove();
+    sess.streamingMsgId = null;
+    // 保留失败气泡并附带一键「失败重发」按钮（同时恢复原草稿避免丢失）
+    userMsg.failed = true;
+    userMsg.errorMsg = err.message;
+    const userGroup = document.getElementById(`msg-user-group-${userMsg.id}`);
+    if (userGroup) {
+      userGroup.outerHTML = renderUserMessageWithFeedback(userMsg, sess.messages.length - 1, sess.messages.length, sess.scenario, settings, sess, getActiveSpeakingId());
+    }
     sess.draft = text;
-    renderApp();
+    setChatInputBusy(false);
+    updateChatTopProgress(sess);
+    const curBox = document.getElementById('chat-input-box');
+    if (curBox && !curBox.value) {
+      curBox.value = text;
+      autoResizeTextarea(curBox);
+    }
+    smoothScrollChat(document.getElementById('chat-stream'), { force: true });
     showToast(`请求失败：${err.message}`, 3800);
   }
 }
@@ -3021,6 +3419,7 @@ function bindGlobalEvents() {
           if (userTurns > 0 && !window.confirm('当前对话尚未生成结束复盘，确定离开返回吗？')) {
             return;
           }
+          cancelActiveStream();
         }
         stopSpeaking();
         state.route = nextRoute;
@@ -3293,9 +3692,41 @@ function bindGlobalEvents() {
           return;
         }
         stopSpeaking();
+        cancelActiveStream();
         state.activeSession = null;
         state.route = 'home';
         renderApp();
+        break;
+      }
+
+      case 'skip-stream': {
+        if (state.activeSession?.streamingMsgId && state.activeSession?.streamFinish) {
+          state.activeSession.streamFinish();
+        }
+        break;
+      }
+
+      case 'scroll-to-bottom': {
+        smoothScrollChat(document.getElementById('chat-stream'), { force: true });
+        break;
+      }
+
+      case 'retry-failed-msg': {
+        const msgId = target.getAttribute('data-msg-id');
+        const sess = state.activeSession;
+        if (!sess || !msgId || sess.sending) break;
+        const idx = sess.messages.findIndex((m) => m.id === msgId);
+        if (idx === -1) break;
+        const retryText = sess.messages[idx].content;
+        sess.messages.splice(idx, 1);
+        document.getElementById(`msg-user-group-${msgId}`)?.remove();
+        const box = document.getElementById('chat-input-box');
+        if (box) {
+          box.value = retryText;
+          autoResizeTextarea(box);
+        }
+        sess.draft = retryText;
+        handleSendUserAnswer();
         break;
       }
 
@@ -3305,6 +3736,7 @@ function bindGlobalEvents() {
       }
 
       case 'finish-session': {
+        cancelActiveStream();
         handleFinishAndReview();
         break;
       }
@@ -3312,8 +3744,23 @@ function bindGlobalEvents() {
       case 'toggle-feedback-card': {
         const msgId = target.getAttribute('data-msg-id');
         if (state.activeSession && msgId) {
-          state.activeSession.collapsedMap[msgId] = !state.activeSession.collapsedMap[msgId];
-          renderApp();
+          const isNowCollapsed = !state.activeSession.collapsedMap[msgId];
+          state.activeSession.collapsedMap[msgId] = isNowCollapsed;
+          const cardEl = document.getElementById(`fb-card-${msgId}`);
+          if (cardEl) {
+            cardEl.classList.toggle('is-collapsed', isNowCollapsed);
+            const chev = document.getElementById(`fb-chev-${msgId}`);
+            if (chev) chev.textContent = isNowCollapsed ? '展开 ▾' : '收起 ▴';
+          } else {
+            renderApp();
+          }
+        } else if (state.route === 'review' && msgId) {
+          const cardEl = document.getElementById(`fb-card-${msgId}`);
+          if (cardEl) {
+            const isNowCollapsed = cardEl.classList.toggle('is-collapsed');
+            const chev = document.getElementById(`fb-chev-${msgId}`);
+            if (chev) chev.textContent = isNowCollapsed ? '展开 ▾' : '收起 ▴';
+          }
         }
         break;
       }
@@ -3329,7 +3776,23 @@ function bindGlobalEvents() {
         const msgId = target.getAttribute('data-msg-id');
         if (state.activeSession && msgId) {
           state.activeSession.transOpenMap[msgId] = !state.activeSession.transOpenMap[msgId];
-          renderApp();
+          const msgObj = state.activeSession.messages.find((m) => m.id === msgId);
+          const zhEl = document.getElementById(`msg-zh-${msgId}`);
+          if (msgObj && zhEl) {
+            const showZh = getSettings().showTranslation || Boolean(state.activeSession.transOpenMap[msgId]);
+            if (showZh) {
+              zhEl.textContent = msgObj.translation || '';
+              zhEl.classList.remove('is-hidden');
+              zhEl.classList.add('bubble-zh-reveal');
+            } else {
+              zhEl.classList.add('is-hidden');
+              zhEl.classList.remove('bubble-zh-reveal');
+            }
+            target.textContent = `译 ${showZh ? '收起' : '中文'}`;
+            smoothScrollChat(document.getElementById('chat-stream'), { force: false });
+          } else {
+            renderApp();
+          }
         }
         break;
       }

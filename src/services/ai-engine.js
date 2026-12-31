@@ -444,6 +444,213 @@ async function callLlmJson({ settings, systemPrompt, userPrompt, temperature = 0
   }
 }
 
+/**
+ * 从尚未接收完整的流式 JSON 文本中实时提取指定字符串字段（例如 "reply"）的增量内容
+ * 会自动剥离已闭合 <think>...</think> 块；若存在未闭合 <think> 则静默返回空串绝不泄露推理过程
+ */
+export function extractPartialJsonString(rawText, fieldName = 'reply') {
+  if (!rawText || typeof rawText !== 'string') {
+    return { text: '', done: false };
+  }
+
+  let cleaned = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  // 存在尚未闭合的 <think> 标签时等待思考结束
+  if (/<think>/i.test(cleaned)) {
+    return { text: '', done: false };
+  }
+
+  const keyRegex = new RegExp(`"${fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\s*:\\s*"`);
+  const match = cleaned.match(keyRegex);
+  if (!match) {
+    return { text: '', done: false };
+  }
+
+  let idx = match.index + match[0].length;
+  let out = '';
+  let done = false;
+
+  while (idx < cleaned.length) {
+    const ch = cleaned[idx];
+    if (ch === '\\') {
+      if (idx + 1 >= cleaned.length) break; // 转义序列跨 chunk 暂止，等下一帧
+      const next = cleaned[idx + 1];
+      if (next === '"' || next === '\\' || next === '/') {
+        out += next;
+        idx += 2;
+      } else if (next === 'n') {
+        out += '\n';
+        idx += 2;
+      } else if (next === 'r') {
+        out += '\r';
+        idx += 2;
+      } else if (next === 't') {
+        out += '\t';
+        idx += 2;
+      } else if (next === 'u') {
+        if (idx + 5 >= cleaned.length) break; // \uXXXX 跨 chunk 暂止
+        const hex = cleaned.slice(idx + 2, idx + 6);
+        const code = parseInt(hex, 16);
+        if (Number.isFinite(code)) {
+          out += String.fromCharCode(code);
+          idx += 6;
+        } else {
+          idx += 2;
+        }
+      } else {
+        out += next;
+        idx += 2;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      done = true;
+      break;
+    }
+    out += ch;
+    idx += 1;
+  }
+
+  return { text: out, done };
+}
+
+/**
+ * 底层流式 LLM 请求调度（OpenAI 兼容接口使用真 SSE 逐 token 推送；Gemini 或不支持 SSE 时平滑回退）
+ */
+async function callLlmJsonStream({
+  settings,
+  systemPrompt,
+  userPrompt,
+  temperature = 0.65,
+  timeoutMs = 50000,
+  onPartialRaw,
+  signal
+}) {
+  const presetId = settings.preset || settings.provider || 'deepseek';
+  const presetMeta = getPresetMeta(presetId);
+  const protocol = settings.protocol || presetMeta.protocol || 'openai';
+
+  // Gemini 暂走常规请求，交由前端流式打字机逐字生长呈现
+  if (protocol === 'gemini' || typeof ReadableStream === 'undefined') {
+    const full = await callLlmJson({ settings, systemPrompt, userPrompt, temperature, timeoutMs });
+    return { rawText: full, usedRealStream: false };
+  }
+
+  const apiKey = String(settings.apiKey || '').trim();
+  const model = String(settings.model || '').trim() || presetMeta.defaultModel;
+  const label = presetMeta.shortLabel || 'AI 接口';
+  const endpoint = normalizeOpenAiEndpoint(settings.baseUrl);
+  const isReasonerModel = /reasoner|r1/i.test(model);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  try {
+    const makeBody = (useJsonFormat) => ({
+      model,
+      stream: true,
+      ...(isReasonerModel ? {} : { temperature }),
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt }
+      ],
+      ...(useJsonFormat && !isReasonerModel ? { response_format: { type: 'json_object' } } : {})
+    });
+
+    let resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify(makeBody(true)),
+      signal: controller.signal
+    });
+
+    if (resp.status === 400) {
+      const retryResp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`
+        },
+        body: JSON.stringify(makeBody(false)),
+        signal: controller.signal
+      });
+      if (retryResp.ok) resp = retryResp;
+    }
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(formatFriendlyApiError(resp.status, errText, label));
+    }
+
+    const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
+    // 某些兼容服务商即使传 stream:true 仍返回普通 JSON，兼容直接读取
+    if (!contentType.includes('text/event-stream') || !resp.body?.getReader) {
+      const data = await resp.json();
+      const rawText = String(data?.choices?.[0]?.message?.content || '').trim();
+      if (!rawText) throw new Error('AI 接口返回内容为空，请检查模型名称是否支持文本对话。');
+      return { rawText, usedRealStream: false };
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let sseBuffer = '';
+    let accumulated = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuffer += decoder.decode(value, { stream: true });
+
+      const lines = sseBuffer.split(/\r?\n/);
+      sseBuffer = lines.pop() || '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || !line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(payload);
+          const delta = parsed?.choices?.[0]?.delta?.content;
+          if (typeof delta === 'string' && delta.length > 0) {
+            accumulated += delta;
+            if (onPartialRaw) onPartialRaw(accumulated);
+          }
+        } catch {
+          // 忽略偶发的心跳或残片行
+        }
+      }
+    }
+
+    if (!accumulated.trim()) {
+      throw new Error('AI 流式返回内容为空，请重试。');
+    }
+    return { rawText: accumulated.trim(), usedRealStream: true };
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('网络问题（请求超时或已取消）：请检查当前网络连接是否通畅。');
+    }
+    if (err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(String(err.message))) {
+      const needProxyHint =
+        presetId === 'gemini' || presetId === 'openai'
+          ? '（提示：国内网络直连 Gemini / OpenAI 通常受限，推荐优先选用 DeepSeek 或通义千问预置）'
+          : '（请检查手机/电脑网络是否在线，以及接口地址是否正确）';
+      throw new Error(`网络问题：无法连接到 ${label} 接口服务器${needProxyHint}。`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 // ==================== 深度打磨的核心 System Prompts ====================
 
 function buildTurnSystemPrompt({ scenario, difficulty, turnIndex }) {
@@ -601,16 +808,25 @@ ${catalogList}
 
 // ==================== 对外暴露的五大核心服务方法 ====================
 
-export async function generateTurnResponse({ settings, scenario, difficulty, messages, userText }) {
+export async function generateTurnResponse({
+  settings,
+  scenario,
+  difficulty,
+  messages,
+  userText,
+  onReplyDelta,
+  signal
+}) {
   const userTurnIndex = messages.filter((m) => m.role === 'user').length;
 
   if (!isLiveAiConfigured(settings)) {
-    return generateDemoTurnResponse({
+    const demo = generateDemoTurnResponse({
       scenario,
       difficulty,
       turnIndex: userTurnIndex,
       userText
     });
+    return { ...demo, streamed: false };
   }
 
   const systemPrompt = buildTurnSystemPrompt({
@@ -630,11 +846,23 @@ ${recentHistory || '(对话刚开始)'}
 【学生本轮最新英文回答（请重点针对这句进行 feedback 纠错与改写，并以角色身份在 reply 中自然接话追问）】：
 Student: ${userText}`;
 
-  const rawText = await callLlmJson({
+  let lastEmittedReply = '';
+  let streamedAny = false;
+  const { rawText } = await callLlmJsonStream({
     settings,
     systemPrompt,
     userPrompt,
-    temperature: 0.65
+    temperature: 0.65,
+    signal,
+    onPartialRaw: (acc) => {
+      if (!onReplyDelta) return;
+      const partial = extractPartialJsonString(acc, 'reply');
+      if (partial.text && partial.text !== lastEmittedReply) {
+        lastEmittedReply = partial.text;
+        streamedAny = true;
+        onReplyDelta(partial.text, { isRealStream: true, done: partial.done });
+      }
+    }
   });
 
   const parsed = parseRobustJson(rawText);
@@ -679,6 +907,7 @@ Student: ${userText}`;
       replyTranslation: String(parsed.replyTranslation || '').trim(),
       isClosing: false,
       isDemo: false,
+      streamed: streamedAny,
       feedback: {
         praise: String(fb.praise || localFallback.praise).trim(),
         corrections: cleanCorrections,
@@ -695,6 +924,7 @@ Student: ${userText}`;
     replyTranslation: '',
     isClosing: false,
     isDemo: false,
+    streamed: streamedAny,
     parseFallbackUsed: true,
     feedback: {
       praise: localFb.praise,
