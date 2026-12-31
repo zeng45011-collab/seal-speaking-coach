@@ -1,0 +1,19 @@
+{
+  "name": "english-speaking-coach",
+  "version": "1.0.0",
+  "description": "海豹口语陪练 (SealSpeak) - 面向海外求职与生活场景的移动端优先英语文字口语陪练 PWA",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node server.mjs",
+    "generate-icons": "node scripts/generate-icons.mjs",
+    "test": "node tests/run-tests.mjs"
+  },
+  "keywords": [
+    "english-learning",
+    "pwa",
+    "interview-prep",
+    "speaking-coach"
+  ],
+  "license": "MIT"
+}

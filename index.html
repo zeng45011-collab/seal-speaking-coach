@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#12b886" />
+  <meta name="description" content="海豹口语陪练 (SealSpeak) — 面向海外求职英文面试与出国日常交流的文字对话模拟口语 PWA，支持每答精准纠错与结束深度复盘。" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="海豹口语" />
+
+  <title>海豹口语陪练 · 英文面试与出国生活实战 PWA</title>
+
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="./src/styles/main.css" />
+</head>
+<body>
+  <div id="app" aria-live="polite">
+    <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;color:#0f766e;font-family:sans-serif;gap:10px">
+      <div style="font-size:40px">🦭</div>
+      <div style="font-weight:800;font-size:16px">海豹口语陪练加载中...</div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/ui/app.js"></script>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+      });
+    }
+  </script>
+</body>
+</html>
